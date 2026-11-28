@@ -89,7 +89,7 @@ python install.py
 
 ---
 
-`cell_su7` 和 `cell_su8` 的 Windows PowerPoint 演示统一为 12 鼠标并行重建：原始路径序列按顺序分成 12 个连续段，图框拉伸、文字逐字出现，完成任务的鼠标立即隐藏。播放前先设置全屏并请求前置，失去前台焦点时暂停。共享光标层、批量显示和文字缓存减少调用；最终文件保留原生可编辑对象。详见 [su7 演示流程](skills/cell_su7/references/powerpoint-workflow.md) 和 [su8 演示流程](skills/cell_su8/references/powerpoint-workflow.md)。
+`cell_su7` 的 Windows PowerPoint 演示可逐次选择 **快速描摹** 或 **细节描摹**。快速描摹以拖框展开图形，使用 `-Mode Drag`。细节描摹沿真实轮廓同步画线，使用 `-Mode Trace`。两种方式都按原顺序分 12 段并行推进，文字逐字出现，完成的光标自动消失。直接说“用 cell_su7 细节描摹这张图”即可选择。`cell_su8` 的 Windows 演示支持 12 光标拖框。 [su7 演示流程](skills/cell_su7/references/powerpoint-workflow.md) · [su8 演示流程](skills/cell_su8/references/powerpoint-workflow.md)
 
 ## cell_ppt
 
