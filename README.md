@@ -91,6 +91,8 @@ python install.py
 
 `cell_su7` 的 Windows PowerPoint 演示可逐次选择 **快速描摹** 或 **细节描摹**。快速描摹以拖框展开图形，使用 `-Mode Drag`。细节描摹沿真实轮廓同步画线，默认每个光标最多移动 **3 厘米/秒**，使用 `-Mode Trace`。想用更慢的速度时可加 `-MaxCursorCmPerSecond 2`。两种方式都按原顺序分 12 段并行推进，文字逐字出现，完成的光标自动消失。直接说“用 cell_su7 细节描摹这张图”即可选择。`cell_su8` 的 Windows 演示支持 12 光标拖框。 [su7 演示流程](skills/cell_su7/references/powerpoint-workflow.md) · [su8 演示流程](skills/cell_su8/references/powerpoint-workflow.md)
 
+Adobe Illustrator 也可选 **快速描摹** 或 **细节描摹**。细节模式由最多 12 个光标沿原生轮廓画线，单个光标默认限速 **3 厘米/秒**，支持通过 `--max-cursor-cm-per-second 2` 降低。Windows Illustrator 2026 已实测，macOS 桥接通过模拟测试。 [Illustrator 演示流程](skills/cell_su7/references/illustrator-workflow.md)
+
 ## cell_ppt
 
 用于做pptx。
