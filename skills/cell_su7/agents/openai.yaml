@@ -1,4 +1,4 @@
 interface:
-  display_name: "Cell · SU7 可编辑科研图"
-  short_description: "回填可编辑文字，Windows PPT 可选快速描摹或细节描摹"
+  display_name: "cell_su7"
+  short_description: "小描识别与可编辑图形，支持快速描摹、细节描摹和动漫图画图"
   default_prompt: "Use $cell_su7 to preserve my figure graphics, restore editable text, and draw in my chosen PPT or Adobe Illustrator."

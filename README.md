@@ -80,8 +80,8 @@ python install.py
 | `cell-visualization-code` | 需要生成、重构或审核 Python Matplotlib/Seaborn 或 MATLAB 绘图代码，统一多图风格，适配 IEEE Transactions、Elsevier 等版式，或检查最终物理尺寸、矢量导出和可复现性时使用 | 不用于反向复现某篇论文的数据图、机制示意图、图片编辑或描摹矢量化 | 实际运行过的绘图代码、必要输入或输入合同、样式 profile 和目标图件 |
 | `cell_reanalyse` | 以一篇论文的方法和结果逐句建立私有方法库，并用自己的数据复分析 | 先确认 Word 对应表，再检索公开方法和 SCI 图表实例；支持逐句确认和自动运行 | 可追溯的 SQLite 方法库、图表与运行清单，以及基于实测数据的方法与结果稿 |
 | `cell-data-figure` | 有参考论文数据图，希望先用代码复现其视觉与结构，通过核验后再替换为自己的真实数据时使用 | 一般绘图代码任务使用 `cell-visualization-code`；不用于机制图、图形摘要、照片编辑或图片描摹 | 最终绘图代码、绘图前数据及 TIF/JPG/PDF 图件 |
-| `cell_su7` | 已有科研图片或获准 SVG，需要重建为可继续修改的 PowerPoint 或 Adobe Illustrator 原生图形，并恢复可编辑文字时使用 | 不用于根据摘要从零设计期刊图，也不用于普通数据绘图；识别及可选处理可能依赖外部服务、凭据和额度 | 可编辑 PPTX 或 Illustrator 图形，以及必要的矢量中间结果 |
-| `cell_su8` | 强力去水印版，功能与 cell_su7 一样，侧重提升去水印质量；按作者经验，cell_su7 可应对约90%的常见情况，建议仅在其结果不满意、个别图片出现扭曲或马赛克时升级 | 去水印每张3额度，路径识别另计，通常约5分钟；图片可能微调，尽量避免马赛克和扭曲；更新为手动可选 | 可编辑 PPTX 或 Illustrator 图形，以及必要的矢量中间结果 |
+| `cell_su7` | 已有图片或经核验的 SVG，需要重建为可编辑的 PowerPoint 或 Adobe Illustrator 图形，或制作绘制过程演示时使用 | 小描识别及可选处理可能依赖外部服务、凭据和额度 | 可编辑 PPTX 或 AI、矢量中间结果，或「动漫图画图」MP4 |
+| `cell_su8` | 强力去水印版，共用可编辑重建流程，侧重提升去水印质量；按作者经验，cell_su7 可应对约90%的常见情况，建议仅在其结果不满意、个别图片出现扭曲或马赛克时升级 | 去水印每张3额度，路径识别另计，通常约5分钟；图片可能微调，尽量避免马赛克和扭曲；更新为手动可选 | 可编辑 PPTX 或 Illustrator 图形，以及必要的矢量中间结果 |
 | `cell-cns-figure` | 提交文字、图片或图文，选择1号（20额度）或2号（45额度）制作科研图时使用 | 外部付费服务；1号适合日常使用，2号适合高嵌套文件、更注重美观 | 识别路径，可选 SVG / PowerPoint（PPTX）/ Adobe Illustrator（AI）展示 |
 | `cell_ppt` | 用于做pptx | 需 PPT API 密钥和额度 | PPTX |
 | `cell-ppt-edited` | 需要快速批量修改已打开的 Windows PowerPoint 中的原生对象，包括填充、线条、字体、几何、组合、渐变、富文本和贝塞尔节点时使用 | 当前版本要求 Windows 桌面版 PowerPoint；不用于把位图重建成矢量图，也不支持 WPS/macOS PowerPoint | 保持文字、路径和版式可编辑的 PPTX |
@@ -92,6 +92,8 @@ python install.py
 `cell_su7` 的 Windows PowerPoint 演示可逐次选择 **快速描摹** 或 **细节描摹**。快速描摹以拖框展开图形，使用 `-Mode Drag`。细节描摹沿真实轮廓同步画线，默认每个光标最多移动 **3 厘米/秒**，使用 `-Mode Trace`。想用更慢的速度时可加 `-MaxCursorCmPerSecond 2`。两种方式都按原顺序分 12 段并行推进，文字逐字出现，完成的光标自动消失。直接说“用 cell_su7 细节描摹这张图”即可选择。`cell_su8` 的 Windows 演示支持 12 光标拖框。 [su7 演示流程](skills/cell_su7/references/powerpoint-workflow.md) · [su8 演示流程](skills/cell_su8/references/powerpoint-workflow.md)
 
 Adobe Illustrator 也可选 **快速描摹** 或 **细节描摹**。细节模式由最多 12 个光标沿原生轮廓画线，单个光标默认限速 **3 厘米/秒**，支持通过 `--max-cursor-cm-per-second 2` 降低。Windows Illustrator 2026 已实测，macOS 桥接通过模拟测试。 [Illustrator 演示流程](skills/cell_su7/references/illustrator-workflow.md)
+
+**第三种展示「动漫图画图」**在小描识别成功并核验 Master SVG 后运行。视频依次展示淡色草稿、逐笔勾线、分区上色和完整成图，默认 18 秒。直接说“用 cell_su7 第三种展示，动漫图画图”即可选择。 [动漫图画图流程](skills/cell_su7/references/anime-playback.md)
 
 ## cell_ppt
 

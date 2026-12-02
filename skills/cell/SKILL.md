@@ -25,7 +25,7 @@ metadata:
 | 生成、重构或审核 Python/MATLAB 科研可视化代码 | `cell-visualization-code` |
 | 用一篇论文的方法和结果建立私有方法库，逐句或自动复分析自己的数据并写稿 | `cell_reanalyse` |
 | 用代码复现论文数据图，再替换为用户数据 | `cell-data-figure` |
-| 把参考科研图重建为可编辑 PPT 或 Illustrator 图形 | `cell_su7` |
+| 把参考图重建为可编辑 PPT 或 Illustrator 图形，或选择快速描摹、细节描摹、动漫图画图展示 | `cell_su7` |
 | 提交文字或图片，选择1号/2号方案返回SVG、识别路径PPTX或导入Adobe Illustrator | `cell-cns-figure` |
 | 根据主题与资料规划、确认报价并制作整套 PPT | `cell_ppt` |
 | 快速编辑已打开 PowerPoint 中的原生对象 | `cell-ppt-edited` 插件 |
