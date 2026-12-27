@@ -55,4 +55,6 @@ python -X utf8 scripts/replay.py --source "D:/文件/成品.pptx" --record yes -
 
 录屏使用 Windows Graphics Capture，按窗口句柄绑定本次完整 PowerPoint 预览。启动时核对 `window-ready.json` 的任务、运行编号、文件标题、窗口句柄及进程。只合入本次播放程序在 `recording-layers.json` 登记并核验通过的真实 Office 下拉菜单和指针窗口。窗口归属、进程、类别或焦点不匹配时跳过对应图层。窗口尺寸变化时等比例适配，切到其他应用时保留预览窗口画面，不抓取桌面或其他应用，不反复抢占前台。
 
+菜单和指针窗口分别在后台启动和停止采集，切页时主画面继续写入。窗口关闭或失去绑定时立即移除对应图层，重新核验通过后再接入。
+
 录屏依赖 FFmpeg 和 `windows-capture>=2.0.1,<3`，按 requirements.txt 安装，缺失时在启动预览前明确报错。演示等待实际视频帧确认后才开始，启动等待上限与本地重放的 15 分钟总上限一致，取消标记仍立即生效。完成后检查指针和已打开菜单的录制帧数，并抽查开头、中间、结尾，拒绝纯色或全程不变的录制；`recording-result.json` 的 `pixels_verified=true` 及 `recording-pixel-check.json` 均通过后才能交付，不能仅凭 MP4 存在或编码信息判定成功。

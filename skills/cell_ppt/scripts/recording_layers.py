@@ -1,6 +1,8 @@
 """Record only the native menu and live pointer windows of this PowerPoint replay."""
 
 import json
+import threading
+import time
 from pathlib import Path
 
 
@@ -83,32 +85,87 @@ def composite(frame, view, root_bounds, overlay, rect):
 
 
 class _Layer:
-    def __init__(self, hwnd, capture):
+    """Own one WGC session without ever making the video writer wait for Office."""
+
+    FIRST_FRAME_TIMEOUT = 0.95
+
+    def __init__(self, hwnd):
         self.hwnd = hwnd
         self.latest = None
-        self.capture = capture
+        self.closed = threading.Event()
+        self.started = time.monotonic()
+        self.worker = threading.Thread(target=self._capture, daemon=True)
+        self.worker.start()
 
-        @capture.event
-        def on_frame_arrived(frame, control):
-            # The WGC callback buffer is valid only until the callback returns.
-            self.latest = frame.frame_buffer.copy()
+    def _capture(self):
+        from windows_capture import WindowsCapture
 
-        @capture.event
-        def on_closed():
-            self.latest = None
+        try:
+            if self.closed.is_set():
+                return
+            capture = WindowsCapture(
+                window_hwnd=self.hwnd,
+                cursor_capture=False,
+                draw_border=False,
+                secondary_window=False,
+                minimum_update_interval=50,
+            )
 
-        self.control = capture.start_free_threaded()
+            @capture.event
+            def on_frame_arrived(frame, control):
+                if self.closed.is_set():
+                    control.stop()
+                    return
+                # WGC owns the buffer until this callback returns.
+                image = frame.frame_buffer.copy()
+                if not self.closed.is_set():
+                    self.latest = image
+
+            @capture.event
+            def on_closed():
+                self.close()
+
+            if self.closed.is_set():
+                return
+            handle = capture.start_free_threaded()
+            while not self.closed.wait(0.2):
+                if handle.is_finished():
+                    return
+            # A disappearing popup usually stops itself. A forced stop can block
+            # on its final callback, so even this fallback stays on the worker.
+            for _ in range(12):
+                if handle.is_finished():
+                    return
+                time.sleep(0.012)
+            if not handle.is_finished():
+                handle.stop()
+        except (RuntimeError, OSError):
+            # Office may destroy the window during either startup or shutdown.
+            pass
+        except Exception as error:
+            # windows-capture 2.x raises a plain Exception when a closing HWND
+            # cannot become a GraphicsCaptureItem. Revalidate on the next frame.
+            if "GraphicsCaptureItem" not in str(error):
+                raise
+        finally:
+            self.close()
+
+    def expired(self):
+        return self.closed.is_set() or (
+            self.latest is None and time.monotonic() - self.started > self.FIRST_FRAME_TIMEOUT
+        )
 
     def close(self):
-        try:
-            self.control.stop()
-        except RuntimeError:
-            # Office may already have destroyed this exact dropdown.
-            pass
+        self.closed.set()
         self.latest = None
 
 
 class RecordingLayers:
+    # Leave room for overlapping menu transitions, but bound stalled sessions
+    # independently so a misbehaving menu cannot starve the pointer window.
+    MAX_RETIRING_PER_ROLE = 4
+    SHUTDOWN_TIMEOUT = 1.5
+
     def __init__(self, directory, binding):
         import win32gui
         import win32process
@@ -118,11 +175,15 @@ class RecordingLayers:
         self.binding = binding
         self.active = {}
         self.frames = {"menu": 0, "cursor": 0}
+        self.retiring = {role: [] for role in self.frames}
         self.menu_opened = False
 
-    def render(self, base, view, bounds):
-        from windows_capture import WindowsCapture
+    def _retire(self, role):
+        layer = self.active.pop(role)
+        layer.close()
+        self.retiring[role].append(layer)
 
+    def render(self, base, view, bounds):
         try:
             info = json.loads(self.path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
@@ -131,20 +192,17 @@ class RecordingLayers:
         if "menu" in wanted:
             self.menu_opened = True
         for role, layer in list(self.active.items()):
-            if layer.hwnd != wanted.get(role):
-                self.active.pop(role).close()
+            if layer.hwnd != wanted.get(role) or layer.expired():
+                self._retire(role)
+        for pending in self.retiring.values():
+            pending[:] = [layer for layer in pending if layer.worker.is_alive()]
         result = base
         for role, hwnd in wanted.items():  # Office dropdown, then the click-through cursor window
             try:
                 if role not in self.active:
-                    capture = WindowsCapture(
-                        window_hwnd=hwnd,
-                        cursor_capture=False,
-                        draw_border=False,
-                        secondary_window=False,
-                        minimum_update_interval=50,
-                    )
-                    self.active[role] = _Layer(hwnd, capture)
+                    if len(self.retiring[role]) >= self.MAX_RETIRING_PER_ROLE:
+                        continue
+                    self.active[role] = _Layer(hwnd)
                 image = self.active[role].latest
                 if image is None:
                     continue
@@ -152,7 +210,7 @@ class RecordingLayers:
             except (self.gui.error, RuntimeError):
                 # These windows can disappear between validation and capture.
                 if role in self.active:
-                    self.active.pop(role).close()
+                    self._retire(role)
                 continue
             if result is base:
                 result = base.copy()
@@ -167,6 +225,10 @@ class RecordingLayers:
             raise RuntimeError("No opened Office dropdown was captured")
 
     def close(self):
-        for layer in self.active.values():
-            layer.close()
-        self.active.clear()
+        for role in list(self.active):
+            self._retire(role)
+        deadline = time.monotonic() + self.SHUTDOWN_TIMEOUT
+        for pending in self.retiring.values():
+            for layer in pending:
+                layer.worker.join(timeout=max(0, deadline - time.monotonic()))
+            pending.clear()
