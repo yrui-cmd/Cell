@@ -14,6 +14,8 @@ from pptx import Presentation
 from typing import NamedTuple
 
 from cursor_overlay import CursorOverlay
+from cursor_ribbon import Action, OfficeBridge, Ribbon, catalog
+from powerpoint_drawing import Drawing
 from path_speed import TracePacer, display_scale, trace_speed
 from path_trace import contour_prefix, drawable_trace
 from swarm_motion import COLORS, FRAMES_PER_SECOND, ease, flight, frame_budget, leaders
@@ -39,9 +41,10 @@ class PreparedPage(NamedTuple):
     clone_keys: dict = None
     traces: dict = None
     connectors: dict = None
+    actions: dict = None
 
 
-def cache_text_steps(source, clone, full):
+def cache_text_steps(source, clone, full, *, insert=False):
     source_range = source.TextFrame.TextRange
     target = clone.TextFrame2.TextRange._oleobj_
     characters_id = target.GetIDsOfNames("Characters")
@@ -50,6 +53,9 @@ def cache_text_steps(source, clone, full):
         bounds = source_range.Characters(offset, units)
         x = float(bounds.BoundLeft) + float(bounds.BoundWidth)
         y = float(bounds.BoundTop) + float(bounds.BoundHeight) * .71
+        if insert:
+            result.append((character, syllable, x, y, None, None))
+            continue
         character_range = target.InvokeTypes(characters_id, 0, 2, (9, 0),
                                              ((3, 49), (3, 49)), offset, units)
         font = character_range.InvokeTypes(character_range.GetIDsOfNames("Font"), 0, 2, (9, 0), ())
@@ -87,16 +93,53 @@ def matches_preview_title(title, path):
     return any(title.startswith(name + " - ") for name in (path.name, path.stem))
 
 
-def fit_preview(window):
+def fit_preview(window, *, native=False):
+    """Set the editor layout once, before any pointers or native edits appear."""
+    if native:
+        # Narrow only a wide thumbnail pane. Respect a smaller or collapsed
+        # pane, even when playing a previous copy again.
+        try:
+            if window.SplitHorizontal > 8:
+                window.SplitHorizontal = 8
+                time.sleep(.12)
+        except Exception:
+            # Some Office layouts do not expose a resizable thumbnail pane.
+            pass
     window.View.ZoomToFit = True
     fitted_zoom = window.View.Zoom
     window.View.ZoomToFit = False
-    window.View.Zoom = fitted_zoom
+    # Leave a small margin for real selection handles on all four sides.
+    window.View.Zoom = max(10, round(fitted_zoom * .96)) if native else fitted_zoom
 
 
-def configure_preview_window(app, window, fullscreen=True):
+def configure_preview_window(app, window, fullscreen=True, *, native=False):
     """Prepare the editor before revealing anything; HideRibbon is a toggle."""
     window.Activate()
+    if native:
+        if fullscreen:
+            app.WindowState = 3
+            window.WindowState = 3
+        # Normal editor view exposes both the native ribbon and the slide pane.
+        for control in ('HideRibbon', 'MinimizeRibbon'):
+            try:
+                if app.CommandBars.GetPressedMso(control):
+                    app.CommandBars.ExecuteMso(control)
+                    time.sleep(.18)
+            except Exception:
+                # Older Office versions may omit one of these controls.
+                pass
+        window.ViewType = 9
+        if fullscreen:
+            app.WindowState = 3
+            window.WindowState = 3
+        time.sleep(.24)
+        try:
+            window.Panes.Item(2).Activate()
+        except Exception:
+            pass
+        fit_preview(window, native=True)
+        time.sleep(.20)
+        return
     window.WindowState = 3
     window.ViewType = 1
     if fullscreen:
@@ -407,12 +450,13 @@ def cache_picture_preview(shape, sid, presenter):
         pass
 
 
-def prepare_page(slide, shapes, W, H, helpers, frame_ids, *, traces=None, connectors=None):
+def prepare_page(slide, shapes, W, H, helpers, frame_ids, *, traces=None, connectors=None, actions=None, native=False):
     """Build helpers while the presentation has no window, never on page entry."""
     # Cache COM properties once. Keep all geometry inside the slide bounds.
     texts, graphics, info, clones, text_steps = {}, {}, {}, {}, {}
+    editor = Drawing(slide, helpers) if native and traces is None else None
     paste_assets = set()
-    for shape in shapes:
+    for ordinal, shape in enumerate(shapes, 1):
         sid = shape.Id
         x, y, w, h = map(float, (shape.Left, shape.Top, shape.Width, shape.Height))
         text = (
@@ -420,16 +464,20 @@ def prepare_page(slide, shapes, W, H, helpers, frame_ids, *, traces=None, connec
             if shape.HasTextFrame and shape.TextFrame.HasText
             else ""
         )
-        info[sid] = (x, y, w, h, shape.ZOrderPosition, text)
+        info[sid] = (x, y, w, h, ordinal, text)
         if text.strip():
             texts[sid] = shape
             clone = shape.Duplicate().Item(1)
             helpers.append(clone)
             clone.Visible = 0
             clone.Left, clone.Top = x, y
-            clone.TextFrame2.TextRange.Font.Fill.Transparency = 1.0
             clones[sid] = clone
-            text_steps[sid] = cache_text_steps(shape, clone, text)
+            if editor:
+                text_steps[sid] = cache_text_steps(shape, clone, text, insert=True)
+                editor.prepare_text(sid, shape, clone)
+            else:
+                clone.TextFrame2.TextRange.Font.Fill.Transparency = 1.0
+                text_steps[sid] = cache_text_steps(shape, clone, text)
         else:
             graphics[sid] = shape
             # Pictures, linked pictures, grouped illustrations, charts/tables and SVGs.
@@ -437,18 +485,43 @@ def prepare_page(slide, shapes, W, H, helpers, frame_ids, *, traces=None, connec
                 paste_assets.add(sid)
         if text.strip() and sid in frame_ids:
             graphics[sid] = shape
-    presenter = CursorOverlay(slide, W, H, COLORS, trace_mode=traces is not None)
-    helpers.append(presenter.shape)
-    if traces is None and len(paste_assets) <= 32:
+    if editor:
+        # PowerPoint recalculates its viewport the first time an overhanging
+        # title has a non-empty line. Reserve its real text bounds, without
+        # visible ink, before fitting the editor. A blank rectangle cannot
+        # reserve line metrics. Remove the helper with the other drafts.
+        for sid, source in texts.items():
+            x, y, w, h = info[sid][:4]
+            if x>=0 and y>=0 and x+w<=W and y+h<=H:
+                continue
+            marker = source.Duplicate().Item(1)
+            helpers.append(marker)
+            marker.Name = 'SU7_EditorBounds'
+            marker.Left, marker.Top = x, y
+            marker.Line.Visible = 0
+            marker.Fill.Visible = 0
+            marker.Shadow.Visible = 0
+            marker.TextFrame2.TextRange.Font.Fill.Transparency = 1.
+            marker.Visible = -1
+    presenter = CursorOverlay(slide, W, H, COLORS, trace_mode=traces is not None,
+                              native_edit=editor is not None)
+    presenter.editor = editor
+    if presenter.shape is not None:
+        helpers.append(presenter.shape)
+    if not editor and traces is None and len(paste_assets) <= 32:
         for sid in paste_assets:
             if int(graphics[sid].Type) in (13, 28):
                 cache_picture_preview(graphics[sid], sid, presenter)
     shapes = {**graphics, **texts}
-    shape_keys = {sid: shape.ZOrderPosition for sid, shape in shapes.items()}
-    clone_keys = {sid: clone.ZOrderPosition for sid, clone in clones.items()}
+    # ZOrderPosition can include members of nested groups. Shapes.Range needs
+    # the top-level collection indices, including the temporary text clones.
+    positions = {item.Id: n for n,item in enumerate(slide.Shapes, 1)}
+    shape_keys = {sid: positions[sid] for sid in shapes}
+    clone_keys = {sid: positions[clone.Id] for sid,clone in clones.items()}
+    presenter.native_by_key = {positions[s.Id]:s for s in (*shapes.values(), *clones.values())}
     return PreparedPage(texts, graphics, info, clones, paste_assets,
                         presenter.pointers, presenter.bubbles, presenter.boxes,
-                        frame_ids, presenter, text_steps, shape_keys, clone_keys, traces, connectors)
+                        frame_ids, presenter, text_steps, shape_keys, clone_keys, traces, connectors, actions)
 
 
 
@@ -469,56 +542,130 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
     unit = min(W, H) / 540
     animated = cues is not None and not tracing
     small_slide = animated and len(ordered_ids) <= 72
+    ribbon = getattr(cues, 'ribbon', None) if animated else None
+    editor = getattr(cues, 'editor', None) if animated else None
+    actions = prepared.actions or {}
+    # A table or an image gives a more informative first tool than a
+    # page-sized backdrop. Do not make the remaining workers wait for it.
+    starters = [part[0] for part in path_parts if part and part[0] in graphic_shapes]
+    preferred = next((sid for kind in ('table','image') for sid in starters
+                      if sid in actions and actions[sid][0].tool == kind), None)
+    if preferred is None:
+        preferred = next((sid for sid in starters
+                          if info[sid][2]*info[sid][3] < W*H*.86), None)
+    departures = set()
+    tick = 0
 
     def click(i, *, reset=False):
         if cues is not None:
             cues.click(i, reset=reset)
 
-    def move_to(i, target, steps):
-        # Tween only free travel. Drag handles and geometry always own the actual tip.
+    def move_to(i, target, steps, *, menu=False):
+        # Native geometry always owns the tip at touchdown. Only free travel bows.
         pointer = pointers[i]
         start = (float(pointer.Left), float(pointer.Top))
-        point = (max(0., min(W, target[0])), max(0., min(H, target[1])))
+        head = cues.headroom / cues.scale if animated else 0.
+        left = cues.leftroom / cues.scale if animated else 0.
+        right = cues.rightroom / cues.scale if animated else 0.
+        point = (max(-left if menu else 0., min(W+(right if menu else 0.), target[0])),
+                 max(-head if menu else 0., min(H, target[1])))
         pointer.Visible = -1
+        opening = i in departures
+        departures.discard(i)
+        if opening:
+            steps = max(steps, 27+(i*5)%10)
+        distance = math.dist(start,point)
+        if animated and distance > .12*max(W,H):
+            steps = max(steps, 6)
+        start_above = (start[0]+left, start[1]+head)
+        end_above = (point[0]+left, point[1]+head)
+        def at(t):
+            if menu and ribbon.stage == 'hover':
+                q = ease(t)
+                dx,dy = point[0]-start[0],point[1]-start[1]
+                # Sweep through the list, keeping the tip inside the dropdown.
+                return (start[0]+dx*q+min(12/cues.scale,abs(dy)*.09)*4*q*(1-q),
+                        start[1]+dy*q)
+            x,y = flight(start_above, end_above, i, t, W+left+right, H+head, opening=opening)
+            return x-left,y-head
+        samples = min(10, max(1, math.ceil(distance * (cues.scale if cues else 1) / (steps*17))))
         for n in range(1, steps+1):
-            pointer.Left, pointer.Top = flight(start, point, i, n / steps, W, H)
+            if animated and samples > 1:
+                cues.routes[i] = [at((n-1+k/samples)/steps) for k in range(1,samples)]
+            pointer.Left, pointer.Top = at(n/steps) if n<steps else point
             yield
+
+    def choose_tool(i, sid, *, text=False):
+        if ribbon is None or cues.surface is None:
+            return False
+        if not ribbon.visits and preferred is not None and tick <= 2 and sid != preferred:
+            return False
+        if ribbon.visits >= 3 and sum(bool(p.Visible) for p in pointers) < 2:
+            return False
+        if sid in actions:
+            action = actions[sid][int(text)]
+        elif text:
+            action = Action('text')
+        elif sid in connectors:
+            action = Action('line',1)
+        elif sid in paste_assets:
+            action = Action('image',0)
+        else:
+            action = Action('shape',('rect' if sid in frame_ids else 'path',''))
+        if not ribbon.reserve(i,action,tick):
+            return False
+        try:
+            if editor and text:
+                if not editor.select(clones[sid]):
+                    return False
+            elif editor and ribbon.tool in ('fill','outline'):
+                x, y = info[sid][:2]
+                obj = editor.begin(sid, graphic_shapes[sid], x, y, sid in clones)
+                if not editor.select(obj):
+                    return False
+            yield from move_to(i, cues.screen_point(ribbon.button()), 23, menu=True)
+            destination = ribbon.open()
+            if not destination:
+                return True
+            cues.surface.track_popup(ribbon.bridge.popup)
+            click(i)
+            visits = metrics.setdefault('menu_actions', {})
+            visits[ribbon.tool] = visits.get(ribbon.tool,0)+1
+            for _ in range(5):
+                yield
+            if not ribbon.bridge.popup:
+                return True
+            ribbon.stage = 'hover'
+            yield from move_to(i, cues.screen_point(destination), 19, menu=True)
+            # Apply only exact values on the verified scratch object.
+            if (ribbon.target_size or ribbon.target_white is not None) and editor:
+                if ribbon.apply_exact(editor.owns_selection()):
+                    click(i)
+            for _ in range(10):
+                yield
+            return True
+        finally:
+            ribbon.close(tick)
+            if cues.surface:
+                cues.surface.track_popup(None)
+            if editor:
+                editor.unselect()
 
     def launch():
-        # A transient tool palette represents each stream's first native operation.
-        # It belongs to the isolated preview and never drives the Windows mouse.
         if not animated:
             return
-        active = [(i, part[0]) for i, part in enumerate(path_parts) if part]
+        active = [i for i,part in enumerate(path_parts) if part]
         if not active:
             return
-        count = len(active)
-        center = (W * .50, H * .51)
         cues.arriving = True
-        for n, (i, sid) in enumerate(active):
-            kind = ("line" if sid in connectors else "text" if sid in texts else
-                    "box" if sid in frame_ids or sid in paste_assets else "point")
-            x = W * (.5 + (n - (count - 1)/2) * .77 / max(6, count-1))
-            y = max(H * .07, 20 / cues.scale)
-            cues.tools[i] = (x, min(H, y), kind)
-            p = pointers[i]
-            p.Left, p.Top = center
-            p.Visible = -1
-        for k in range(1, 36):
-            for n, (i, _) in enumerate(active):
-                p = pointers[i]
-                target = cues.tools[i][:2]
-                duration = 25 + (n*7) % 9
-                p.Left, p.Top = flight(center, target, i, k / duration, W, H, opening=True)
-                if k == duration:
-                    click(i)
-            cues.publish()
-            yield
-        cues.tools.clear()
-        cues.arriving = False
-        metrics["launch_workers"] = count
-        metrics["lead_workers"] = len(cues.badges)
-
+        departures.update(active)
+        for i in active:
+            ptr = pointers[i]
+            ptr.Left, ptr.Top = W*.50, H*.51
+            ptr.Visible = -1
+        metrics.update(launch_workers=len(active),lead_workers=len(cues.badges))
+        cues.publish()
+        yield
 
     def show_shape(sid, visible=True, clone=False):
         if prepared.presenter is not None:
@@ -542,14 +689,20 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
         show_shape(sid, clone=sid in clones)
         drawn.add(sid)
 
-    def quick_connector(i, trace):
+    def quick_connector(i, sid, trace, steps_to_start):
         p = pointers[i]
-        yield from move_to(i, trace.at(0)[0], travel_steps)
+        yield from move_to(i, trace.at(0)[0], steps_to_start)
         click(i)
         steps = max(5, drag_steps)
+        origin = trace.at(0)[0]
+        if editor:
+            editor.begin(sid, graphic_shapes[sid], *origin)
         for n in range(1, steps + 1):
             (p.Left, p.Top), prefix = trace.at(ease(n / steps))
-            presenter.trace_paths[i] = prefix
+            if editor:
+                editor.extend_line(sid, origin, (p.Left,p.Top))
+            else:
+                presenter.trace_paths[i] = prefix
             yield
         presenter.trace_paths[i] = ()
         click(i)
@@ -561,10 +714,12 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
         for sid in queue:
             active_kind[i] = "graphic"
             x, y, sw, sh, *_ = info[sid]
+            visit = yield from choose_tool(i,sid)
+            travel = max(travel_steps,27) if visit else travel_steps
             if animated and sid in connectors:
-                yield from quick_connector(i, connectors[sid])
+                yield from quick_connector(i, sid, connectors[sid], travel)
             elif sid in frame_ids or sid in paste_assets:
-                yield from move_to(i, (x, y), travel_steps)
+                yield from move_to(i, (x, y), travel)
                 click(i)
                 box = boxes[i]
                 left, top = max(0, x), max(0, y)
@@ -572,12 +727,22 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
                 height = max(1, min(H, y + sh) - top)
                 box.Left, box.Top = left, top
                 box.Width = box.Height = 1
-                box.Visible = -1
+                if editor:
+                    editor.begin(sid, graphic_shapes[sid], left, top, sid in clones)
+                # Only the pointer and its trail are drawn by SU7. PowerPoint
+                # owns the actual shape being expanded on the active slide.
+                box.Visible = 0 if editor else -1
                 box.thumbnail = sid
                 for frame in range(1, drag_steps + 1):
                     progress = ease(frame / drag_steps)
                     current_w, current_h = max(1, width * progress), max(1, height * progress)
                     box.Width, box.Height = current_w, current_h
+                    if editor:
+                        # Spread COM work across workers on dense slides. The
+                        # pointer keeps moving between native resize steps.
+                        stride = 3 if len(ordered_ids) > 72 else 1
+                        if frame == drag_steps or (frame+i)%stride == 0:
+                            editor.grow(sid, current_w, current_h)
                     c.Left = min(W, left + current_w)
                     c.Top = min(H, top + current_h)
                     metrics["graphic_drag_frames"] = metrics.get("graphic_drag_frames", 0) + 1
@@ -588,8 +753,10 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
                 bubble.Visible = 0
                 metrics["dragged_graphics"] = metrics.get("dragged_graphics", 0) + 1
             else:
-                yield from move_to(i, (x + sw / 2, y + sh / 2), travel_steps)
+                yield from move_to(i, (x + sw / 2, y + sh / 2), travel)
                 click(i)
+            if editor:
+                editor.finish(sid)
             reveal_graphic(sid)
             yield
             if small_slide:
@@ -670,6 +837,11 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
             ]
             if sid in frame_ids:
                 parents.append(sid)
+            if animated and i in departures and any(k not in drawn for k in parents):
+                # An early text worker can approach its label while the frame
+                # expands. It still cannot reveal a letter before its parent.
+                active_kind[i] = "waiting"
+                yield from move_to(i, (x+sw*.12, y+sh*.42), 30)
             while any(k not in drawn for k in parents):
                 active_kind[i] = "waiting"
                 c.Visible = 0
@@ -680,7 +852,8 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
                 x, y = steps[0][2:4]
             start = max(0, min(W, x)), max(0, min(H, y))
             if pacer is None:
-                yield from move_to(i, start, travel_steps)
+                visit = yield from choose_tool(i, sid, text=True)
+                yield from move_to(i, start, max(travel_steps,27) if visit else travel_steps)
             else:
                 yield from pacer.relocate(i, c, start)
                 yield
@@ -693,11 +866,12 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
                 if pacer is not None:
                     yield from pacer.move(c, (cx, cy))
                 elif animated and (cx < c.Left - 20 * unit or abs(cy-c.Top) > 14 * unit):
-                    yield from move_to(i, (cx, cy), min(18, travel_steps))
+                    visit = yield from choose_tool(i, sid, text=True)
+                    yield from move_to(i, (cx, cy), 27 if visit else min(18, travel_steps))
                     click(i)
                 elif not small_slide:
                     c.Left, c.Top = cx, cy
-                if is_han:
+                if is_han and not editor:
                     b.Left, b.Top = cx + 5*unit, cy - 33*unit
                     bubble_range.Text = py
                     b.Visible = -1
@@ -711,11 +885,16 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
                 elif is_han:
                     yield
                 c.Left, c.Top = cx, cy
-                com_retry(lambda: fill.InvokeTypes(
-                    transparency_id, 0, 4, (24, 0), ((4, 1),), 0.0
-                ))
+                if editor:
+                    editor.append(sid, ch)
+                else:
+                    com_retry(lambda: fill.InvokeTypes(
+                        transparency_id, 0, 4, (24, 0), ((4, 1),), 0.0
+                    ))
                 b.Visible = 0
                 yield
+            if editor:
+                editor.verify_text(sid, full)
             show_shape(sid)
             show_shape(sid, visible=False, clone=True)
         active_kind.pop(i, None)
@@ -742,6 +921,9 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
     yield from launch()
     agents = [path_worker(index, part) for index, part in enumerate(path_parts)]
     while agents:
+        tick += 1
+        if animated and tick > 20:
+            cues.arriving = False
         agents = advance(agents)
         active_workers = sum(value != "waiting" for value in active_kind.values())
         metrics["max_active_workers"] = max(metrics["max_active_workers"], active_workers)
@@ -757,7 +939,12 @@ def page_stream(prepared, W, H, helpers, metrics, *, pacer=None):
         yield
     if cues is not None:
         metrics.update(click_cues=cues.pulse_count, overlay_frames=cues.frame,
-                       overlay_fallbacks=cues.fallbacks, fixed_view=True)
+                       overlay_fallbacks=cues.fallbacks, fixed_view=True,
+                       menu_visits=ribbon.visits if ribbon else 0,
+                       native_size_selections=ribbon.selections if ribbon else 0,
+                       native_fill_selections=ribbon.colors if ribbon else 0)
+    if editor:
+        metrics.update(editor.report())
     # Hide only here. Delete in one final cleanup, never during typing.
     for helper in helpers:
         helper.Visible = 0
@@ -800,9 +987,10 @@ def run(manifest):
         from path_trace import load_traces
         traces = load_traces(copy)
     connectors = {} if mode == "trace" else quick_connectors(copy)
+    actions = {} if mode == "trace" else catalog(Presentation(source))
     helpers = {}
     metrics = {}
-    app = deck = None
+    app = deck = bridge = None
     presenters = []
     completed = False
     with exclusive_playback():
@@ -825,12 +1013,12 @@ def run(manifest):
                     slides[page], pending[page], width, height, helpers[page],
                     set(state["frame_ids"].get(page, [])),
                     traces=traces.get(page, {}) if traces is not None else None,
-                    connectors=connectors.get(page, {}),
+                    connectors=connectors.get(page, {}), actions=actions.get(page, {}), native=mode=='drag',
                 )
                 presenters.append(prepared[page].presenter)
             window = deck.NewWindow()
             fullscreen = state.get("fullscreen", True)
-            configure_preview_window(app, window, fullscreen)
+            configure_preview_window(app, window, fullscreen, native=mode=="drag")
             if pending:
                 window.View.GotoSlide(min(slides[k].SlideIndex for k in pending))
             import win32process
@@ -854,6 +1042,13 @@ def run(manifest):
                 "start_file": str(start_file) if start_file else None,
             }), encoding="utf-8")
             request_preview_foreground(window, win32gui, preview_hwnd)
+            if mode == "drag":
+                bridge = OfficeBridge(preview_hwnd)
+                for presenter in presenters:
+                    presenter.editor.window = window
+                    presenter.ribbon = Ribbon(bridge)
+                if preview_has_focus(win32gui, preview_hwnd):
+                    bridge.discover()
             print("ELEMENT_PLAYBACK_EDITOR_OPEN", flush=True)
             if fullscreen:
                 print("ELEMENT_PLAYBACK_FULLSCREEN_READY", flush=True)
@@ -874,10 +1069,11 @@ def run(manifest):
             active = window
             view = active.View
             slide = view.Slide
+            page = str(slide.SlideID)
             while pending:
                 if (manifest.parent / "playback.cancel").exists() or (stop_file and stop_file.exists()):
                     raise RuntimeError("Playback cancelled")
-                if not preview_has_focus(win32gui, preview_hwnd):
+                if not (preview_has_focus(win32gui, preview_hwnd) or (bridge and bridge.focused())):
                     if not waiting:
                         if attached is not None:
                             attached.detach()
@@ -895,6 +1091,7 @@ def run(manifest):
                 if time.monotonic() - last_view_check > 0.25:
                     view = active.View
                     slide = view.Slide
+                    page = str(slide.SlideID)
                     layout = (win32gui.GetWindowRect(preview_hwnd), view.Zoom)
                     if window_layout != layout and attached is not None:
                         attached.detach()
@@ -902,7 +1099,7 @@ def run(manifest):
                     window_layout = layout
                     last_view_check = time.monotonic()
                 if limit is not None:
-                    layout = (win32gui.GetWindowRect(preview_hwnd), view.Zoom)
+                    layout = window_layout
                     if layout != speed_layout:
                         calibrated_scale = display_scale(active, preview_hwnd)
                         speed_layout = layout
@@ -913,14 +1110,18 @@ def run(manifest):
                             "mm_per_point": calibrated_scale.mm_per_point,
                             "limit_cm_per_second": limit,
                         }), flush=True)
-                page = str(slide.SlideID)
                 if page not in pending:
+                    if attached is not None:
+                        attached.detach()
+                        attached = None
                     time.sleep(0.1)
                     continue
                 if attached is not prepared[page].presenter:
                     if attached is not None:
                         attached.detach()
                     attached = prepared[page].presenter
+                    if bridge and (not bridge.buttons or attached.frame):
+                        bridge.discover()
                     attached.attach(preview_hwnd, active)
                 if page not in streams:
                     if limit is not None:
@@ -962,7 +1163,8 @@ def run(manifest):
                         )
                         active.View.GotoSlide(slides[next_page].SlideIndex)
                         slide = slides[next_page]
-                        last_view_check = time.monotonic()
+                        page = next_page
+                        last_view_check = 0.0
                 remaining = FRAME_DELAY - (time.perf_counter() - frame_started)
                 if remaining > 0:
                     time.sleep(remaining)
@@ -1002,7 +1204,9 @@ def run(manifest):
             print(f"PATH_PLAYBACK_OK|objects={sum(len(ids) for ids in state['targets'].values())}"
                   f"|seconds={time.monotonic() - started:.3f}|file={copy}|mode={mode}", flush=True)
         finally:
-            # Failed previews stay recoverable; never leave simulated cursors in saved output.
+            if bridge:
+                bridge.shutdown()
+            # Failed previews stay recoverable. Remove all temporary editor objects.
             if deck is not None:
                 for page_helpers in helpers.values():
                     for helper in page_helpers:

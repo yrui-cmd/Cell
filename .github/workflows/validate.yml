@@ -60,12 +60,20 @@ jobs:
         run: python -m pip install pywin32==311
       - name: Test su7 native reconstruction playback
         run: python -m unittest discover -s skills/cell_su7/tests -p test_graphic_drag.py
+      - name: Test su7 fixed-view cursors, tapered trails and transient menus
+        run: python -m unittest discover -s skills/cell_su7/tests -p 'test_cursor_*.py'
       - name: Test su7 Illustrator tracing routes
         run: python skills/cell_su7/tests/test_illustrator_trace.py
       - name: Test su7 anime presentation routing
         run: python skills/cell_su7/tests/test_anime_playback.py
       - name: Test su7 recognition approval and recovery with mock responses
         run: python skills/cell_su7/tests/test_gradient_tracing.py
+      - name: Test cell_ppt native editing, cursor trails and automatic cleanup
+        run: python -X utf8 -m unittest discover -s skills/cell_ppt/tests -p test_native_cursors.py
+      - name: Install window capture test dependencies
+        run: python -m pip install "numpy>=1.24,<3" "opencv-python-headless>=4.8,<6"
+      - name: Test cell_ppt editor, menu and cursor window binding
+        run: python -X utf8 -m unittest discover -s skills/cell_ppt/tests -p test_window_recording.py
       - name: Test su8 native reconstruction playback
         run: python -m unittest discover -s skills/cell_su8/tests -p test_graphic_drag.py
 

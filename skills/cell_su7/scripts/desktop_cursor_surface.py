@@ -26,17 +26,31 @@ def slide_rectangle(window, width, height):
 
 
 class DesktopSurface:
-    """Owned, non-activating, click-through window confined to the fitted slide."""
+    """Click-through surface over the slide and the available editor strip above it."""
 
-    def __init__(self, owner, window, width, height):
+    def __init__(self, owner, window, width, height, *, toolbar=False, frame_width=1440):
         self.owner = owner
         self.hwnd = self.dc = self.dib = self.old = None
         self.shown = False
-        self.bounds = slide_rectangle(window, width, height)
-        x, y, right, bottom = self.bounds
-        self.size = (right - x, bottom - y)
+        self.slide_bounds = slide_rectangle(window, width, height)
+        x, y, right, bottom = self.slide_bounds
         with office_dpi_context(owner):
             left, top, stop, edge = gui.GetWindowRect(owner)
+            # Include the real Office command strip and its dropdowns. Keep
+            # coordinates in physical screen pixels across Windows DPI scales.
+            ratio = max(.001, (right-x)/max(frame_width,1))
+            x0, y0, stop0 = x, y, right
+            if toolbar:
+                centers = [point[0] for point in toolbar.values() if point]
+                if centers:
+                    x = min(x, max(left+16, min(centers)-390))
+                    y = min(y, top+44)
+                    right = max(right, min(stop-16, max(centers)+500))
+            self.insets = (round((x0-x)/ratio), round((y0-y)/ratio),
+                           round((right-stop0)/ratio))
+            self.popup = None
+            self.bounds = x, y, right, bottom
+            self.size = (right - x, bottom - y)
             if (min(self.size) < 2 or max(self.size) > 16384 or
                     x < left - 3 or y < top - 3 or right > stop + 3 or bottom > edge + 3):
                 raise ValueError("PowerPoint slide is not fitted inside the preview window")
@@ -63,6 +77,21 @@ class DesktopSurface:
                 self.close()
                 raise
 
+    def track_popup(self, popup):
+        # A PowerPoint dropdown is a second, Office-owned HWND. Keep the
+        # transparent pointer surface clickable-through above it only while
+        # that exact popup is active. Never activate or reposition Office.
+        if popup == self.popup:
+            return
+        if popup and (not gui.IsWindowVisible(popup) or gui.GetWindow(popup, 4) != self.owner
+                      or gui.GetClassName(popup) != "Net UI Tool Window"):
+            return
+        self.popup = popup
+        order = con.HWND_TOPMOST if popup else con.HWND_NOTOPMOST
+        gui.SetWindowPos(self.hwnd, order, 0, 0, 0, 0,
+                         con.SWP_NOMOVE | con.SWP_NOSIZE | con.SWP_NOACTIVATE |
+                         con.SWP_NOOWNERZORDER)
+
     def hide(self):
         if self.shown and gui.IsWindow(self.hwnd):
             gui.ShowWindow(self.hwnd, con.SW_HIDE)
@@ -71,7 +100,9 @@ class DesktopSurface:
     def present(self, image):
         # Use a single premultiplied buffer. No per-frame Office imports, files or history.
         foreground = gui.GetForegroundWindow()
-        if not foreground or gui.GetAncestor(foreground, 2) != self.owner or gui.IsIconic(self.owner):
+        popup = getattr(self, 'popup', None)
+        own_menu = (popup and foreground == popup and gui.GetWindow(popup, 4) == self.owner)
+        if not foreground or (not own_menu and gui.GetAncestor(foreground, 2) != self.owner) or gui.IsIconic(self.owner):
             self.hide()
             return
         raw = image.tobytes("raw", "BGRa")

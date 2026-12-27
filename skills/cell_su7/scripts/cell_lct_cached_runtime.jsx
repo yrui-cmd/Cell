@@ -493,7 +493,7 @@
           if (cursors === null) {
             cursors = cursorKit().batch(targetDocument, placement.artboard, function (point) {
               return mapPoint(point, viewBox, scale, origin[0], origin[1]);
-            }, config.totalAtoms || payload.atoms.length, stop);
+            }, config.totalAtoms || payload.atoms.length, stop, config.batchGroupName);
           }
           if (!cursors.wave(upcoming)) return "PARTIAL|Presentation stopped";
         }

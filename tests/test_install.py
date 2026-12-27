@@ -20,6 +20,16 @@ def test_install_copies_every_non_plugin_skill():
         assert set(installed) == EXPECTED
         assert {path.name for path in destination.iterdir()} == EXPECTED
         assert all((destination / name / "SKILL.md").is_file() for name in EXPECTED)
+        for component in ("cursor_ribbon.py", "powerpoint_controls.ps1", "powerpoint_drawing.py"):
+            entry = Path("cell_su7/scripts") / component
+            assert (destination / entry).read_bytes() == (SOURCE / entry).read_bytes()
+        for component in (
+            "swarm_playback.py", "cursor_overlay.py", "desktop_cursor_surface.py",
+            "swarm_motion.py", "cursor_ribbon.py", "powerpoint_controls.ps1",
+            "powerpoint_drawing.py", "replay.py", "window_recording.py", "recording_layers.py",
+        ):
+            entry = Path("cell_ppt/scripts") / component
+            assert (destination / entry).read_bytes() == (SOURCE / entry).read_bytes()
         for name in ("cell_su7", "cell_su8"):
             for relative in ("scripts/ppt_swarm_playback.py", "scripts/cursor_overlay.py",
                              "scripts/prepare_path_playback.py", "scripts/run_ppt_path_playback.ps1",

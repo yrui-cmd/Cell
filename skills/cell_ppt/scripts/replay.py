@@ -94,7 +94,7 @@ def export_delivery(root, source, preview, video=None):
 def run(args):
     if sys.platform != "win32":
         raise ValueError("This local multi-pointer replay requires Windows PowerPoint")
-    # Match gdigrab's physical pixels on displays using 125%/150% scaling.
+    # Match the captured window's physical pixels on displays using 125%/150% scaling.
     import ctypes
 
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -107,7 +107,11 @@ def run(args):
     import win32gui, win32process
     from window_recording import WindowRecorder, bound_window
     if args.record == "yes":
-        import windows_capture  # Fail before creating a preview when the dependency is absent.
+        from inspect import signature
+        from windows_capture import WindowsCapture
+
+        if "window_hwnd" not in signature(WindowsCapture).parameters:
+            raise ValueError("Recording requires windows-capture>=2.0.1,<3. Install requirements.txt first.")
 
     root = (
         Path(args.output_dir).resolve()
@@ -161,8 +165,9 @@ def run(args):
                 if not ready.exists():
                     time.sleep(0.1)
                     continue
-                record_hwnd = bound_window(read(ready), state, win32gui, win32process)
-                recorder = WindowRecorder(ffmpeg, record_hwnd, root)
+                binding = read(ready)
+                record_hwnd = bound_window(binding, state, win32gui, win32process)
+                recorder = WindowRecorder(ffmpeg, record_hwnd, root, binding)
             if recorder:
                 if recorder.poll() is not None:
                     raise RuntimeError(
@@ -222,6 +227,7 @@ def run(args):
                     "path": str(root / "PPT-output.mp4"),
                     "scope": "entire_powerpoint_window",
                     "capture_backend": "windows_graphics_capture",
+                    "layer_frames": recorder.layers.frames,
                     "pixels_verified": False,
                 },
             )
@@ -232,6 +238,7 @@ def run(args):
     if recorder and recorder.returncode:
         raise RuntimeError("PPT finished but recording failed")
     if recorder:
+        recorder.layers.verify(any(targets.values()))
         fields = dict(
             line.split("=", 1)
             for line in (root / "recording-progress.txt").read_text().splitlines()

@@ -13,30 +13,37 @@ from swarm_motion import LABEL_LIMIT, clamp
 
 
 class CursorOverlay:
-    TRAIL_SECONDS = .265
+    TRAIL_SECONDS = .78
     ARROW = ((0, 0), (7, 28), (12, 20), (20, 31), (26, 26), (18, 17), (28, 14))
     HINT_SIZE = (88, 22)
 
-    def __init__(self, slide, width, height, colors, *, trace_mode=False):
+    def __init__(self, slide, width, height, colors, *, trace_mode=False, native_edit=False):
         self.width, self.height = width, height
         self.palette = [tuple(bytes.fromhex(color)) for color in colors]
-        self.scale = min(2, 1440 / width, 1080 / height)
+        # Small physical slides may still fill the editor on screen.
+        sampling = 2 if trace_mode else max(2, 740 / width, 300 / height)
+        self.scale = min(sampling, 1440 / width, 1080 / height)
         self.trace_mode = trace_mode
         self.image = Image.new('RGBA', (max(1, round(width * self.scale)), max(1, round(height * self.scale))))
         self.unit = clamp(min(self.image.width / 1360, self.image.height / 780), .78, 1.12)
         self.directory = tempfile.TemporaryDirectory(prefix='cell-ppt-cursors-')
         self.frame = 0
         self.pending_visibility = {}
+        self.native_by_key = {}
         self.last_snapshot = None
         self.last_time = time.perf_counter()
-        self.histories = [deque(maxlen=22) for _ in colors]
+        self.trail_clock = 0.
+        self.slide_size = self.image.size
+        self.leftroom = self.headroom = self.rightroom = 0
+        self.ribbon = self.editor = None
+        self.routes = [[] for _ in colors]
+        self.histories = [deque(maxlen=112) for _ in colors]
         self.trace_paths = [()] * len(colors)
         self.pointers = [SimpleNamespace(Left=0, Top=0, Visible=0) for _ in colors]
         self.boxes = [SimpleNamespace(Left=0, Top=0, Width=1, Height=1, Visible=0) for _ in colors]
         self.bubbles = [SimpleNamespace(Left=0, Top=0, Visible=0,
             TextFrame=SimpleNamespace(TextRange=SimpleNamespace(Text=''))) for _ in colors]
         self.pulses = {}
-        self.tools = {}
         self.thumbnails = {}
         self.arriving = False
         self.surface = None
@@ -48,11 +55,13 @@ class CursorOverlay:
         self.label_font = (ImageFont.truetype(str(font_path), round(39 * self.unit))
                            if font_path.exists() else ImageFont.load_default())
         self.style(list(range(min(LABEL_LIMIT, len(colors)))))
-        self.shape = slide.Shapes.AddShape(1, 0, 0, width, height)
-        self.shape.Name = 'SwarmCursorOverlay'
-        self.shape.Line.Visible = 0
-        self.shape.Visible = 0
-        self.set_picture = self.shape.Fill.UserPicture
+        self.shape = self.set_picture = None
+        if not native_edit:
+            self.shape = slide.Shapes.AddShape(1, 0, 0, width, height)
+            self.shape.Name = 'SwarmCursorOverlay'
+            self.shape.Line.Visible = 0
+            self.shape.Visible = 0
+            self.set_picture = self.shape.Fill.UserPicture
         self.shape_range = slide.Shapes.Range
 
     def style(self, primary):
@@ -71,22 +80,44 @@ class CursorOverlay:
         self.detach()
         try:
             from desktop_cursor_surface import DesktopSurface
-            self.surface = DesktopSurface(owner, window, self.width, self.height)
-            self.shape.Visible = 0
+            self.surface = DesktopSurface(owner, window, self.width, self.height,
+                                          toolbar=self.ribbon.bridge.buttons if self.ribbon else None,
+                                          frame_width=self.slide_size[0])
+            self.set_insets(*self.surface.insets)
+            if self.shape is not None:
+                self.shape.Visible = 0
         except Exception as error:
             self.disable_surface(error)
 
+    def set_insets(self, left, top, right):
+        edges = tuple(max(0, int(v)) for v in (left, top, right)) if not self.trace_mode else (0,0,0)
+        if edges != (self.leftroom, self.headroom, self.rightroom):
+            self.leftroom, self.headroom, self.rightroom = edges
+            self.image = Image.new('RGBA', (self.slide_size[0]+edges[0]+edges[2], self.slide_size[1]+edges[1]))
+            self.last_snapshot = None
+
+    def screen_point(self, pixel):
+        # The UI Automation peer and the surface both report physical pixels.
+        x, y, right, bottom = self.surface.slide_bounds
+        return ((pixel[0]-x)*self.width/(right-x), (pixel[1]-y)*self.height/(bottom-y))
+
     def detach(self):
+        if self.ribbon:
+            self.ribbon.bridge.dismiss()
         if self.surface is not None:
             self.surface.close()
             self.surface = None
         self.last_snapshot = None
         self.pulses.clear()
-        for history in self.histories:
+        for history, route in zip(self.histories, self.routes):
             history.clear()
+            route.clear()
 
     def disable_surface(self, error):
         self.detach()
+        self.set_insets(0,0,0)
+        if self.editor is not None:
+            raise RuntimeError("PowerPoint cursor surface unavailable in native editing mode") from error
         self.fallbacks += 1
         print("ELEMENT_PLAYBACK_PICTURE_FALLBACK|" + type(error).__name__, flush=True)
 
@@ -97,11 +128,15 @@ class CursorOverlay:
         pointer = self.pointers[index]
         if reset:
             self.histories[index].clear()
+            self.routes[index].clear()
         self.pulses[index] = (pointer.Left, pointer.Top, None)
         self.pulse_count += 1
 
     def project(self, x, y):
-        return round(x * self.scale), round(y * self.scale)
+        return self.leftroom+round(x * self.scale), self.headroom+round(y * self.scale)
+
+    def slide_point(self, xy):
+        return (xy[0] - self.leftroom) / self.scale, (xy[1] - self.headroom) / self.scale
 
     def arrow_sprites(self, color):
         scale = 3 * self.unit
@@ -137,9 +172,9 @@ class CursorOverlay:
         if right <= left or bottom <= top:
             return
         if not self.trace_mode:
-            for x in range(0, self.image.width, 12):
+            for x in range(self.leftroom, self.leftroom+self.slide_size[0], 12):
                 draw.line((x, bottom, x+6, bottom), fill=color+(86,))
-            for y in range(0, self.image.height, 12):
+            for y in range(self.headroom, self.image.height, 12):
                 draw.line((right, y, right, y+6), fill=color+(86,))
         draw.rectangle((left, top, right, bottom), fill=color+(10,), outline=color+(185,))
         handles = [(left, top), (left, bottom), (right, top), (right, bottom)]
@@ -151,12 +186,14 @@ class CursorOverlay:
 
     def pointer_visual(self, index, now):
         pointer, history = self.pointers[index], self.histories[index]
+        route, self.routes[index] = self.routes[index], []
         if not pointer.Visible:
             history.clear()
             self.pulses.pop(index, None)
             return None, ()
         x, y = pointer.Left, pointer.Top
-        if not (0 <= x <= self.width and 0 <= y <= self.height):
+        if not (-self.leftroom / self.scale <= x <= self.width+self.rightroom/self.scale
+                and -self.headroom / self.scale <= y <= self.height):
             history.clear()
             return None, ()
         point = self.project(x, y)
@@ -166,6 +203,13 @@ class CursorOverlay:
         point = min(point[0], self.image.width-1), min(point[1], self.image.height-1)
         while history and now-history[0][0] > self.TRAIL_SECONDS:
             history.popleft()
+        if history and route and not self.trace_mode:
+            # A slow host may paint only a few frames per arc. Keep the actual
+            # intervening curve samples, independently of the Office refresh rate.
+            last = history[-1][0]
+            for k, vertex in enumerate(route, 1):
+                if vertex != history[-1][1]:
+                    history.append((last+(now-last)*k/(len(route)+1), vertex))
         if self.trace_mode and history and self.last_snapshot and self.trace_paths[index]:
             # Include intermediate corners between two display samples. A straight
             # chord through a sharp turn would draw outside the native outline.
@@ -183,21 +227,61 @@ class CursorOverlay:
         else:
             history[-1] = (now, (x, y))
         segments, end, length = [], point, 0.
+        limit = min(830., max(self.slide_size) * .57)
         for timestamp, xy in reversed(history):
             start = self.project(*xy)
             distance = math.dist(start, end)
             if not distance:
                 continue
-            # A slide switch or a collapsed batch must never leave a line across the slide.
-            if distance > .36 * max(self.image.size):
+            # Never bridge a teleport, focus change or disjoint contour.
+            if distance > .36 * max(self.slide_size):
                 break
-            length += distance
-            fade = (1 - (now - timestamp) / self.TRAIL_SECONDS) * clamp((516-length)/145)
-            if fade <= 0:
+            age = (now-timestamp) / self.TRAIL_SECONDS
+            visible = clamp((limit-length)/distance)
+            if not visible:
                 break
-            segments.append((start, end, round(218*fade)))
+            if visible < 1:
+                start = tuple(round(b+(a-b)*visible) for a,b in zip(start,end))
+            length += distance*visible
+            fade = (1 - min(1, age)**1.5) * (1 - (min(1, length/limit))**1.85)
+            segments.append((start, end, max(4, round(243*fade))))
             end = start
         return point, tuple(reversed(segments))
+
+    def draw_trail(self, trail, color):
+        """Supersample one small alpha mask, never a full slide per pointer."""
+        if not trail:
+            return
+        points = [a for a,_,alpha in trail if alpha >= 8]
+        if not points:
+            return
+        points.append(trail[-1][1])
+        xs, ys = zip(*points)
+        left,top = max(0,min(xs)-5),max(0,min(ys)-5)
+        w,h = min(self.image.width,max(xs)+6)-left,min(self.image.height,max(ys)+6)-top
+        if w<1 or h<1:
+            return
+        if w*h > 24576 and len(trail)>3:
+            half = len(trail)//2
+            self.draw_trail(trail[:half], color)
+            self.draw_trail(trail[half:], color)
+            return
+        mask = Image.new('L', (2*w, 2*h))
+        draw = ImageDraw.Draw(mask)
+        strokes = []
+        for (ax,ay),(bx,by),opacity in trail:
+            if opacity < 8:
+                continue
+            coords = ((ax-left)*2+1,(ay-top)*2+1,(bx-left)*2+1,(by-top)*2+1)
+            width = max(1,round(self.unit*(1.2 + opacity/35)))
+            if opacity > 75:
+                draw.line(coords, fill=opacity//4, width=width+4)
+            strokes.append((coords,width,opacity))
+        for coords,width,opacity in strokes:
+            draw.line(coords, fill=opacity, width=width)
+        ink = Image.new('RGBA',(w,h),color)
+        ink.putalpha(mask.reduce(2))
+        self.image.alpha_composite(ink, (left,top))
 
     def draw_badge(self, index, x, y, occupied):
         badge = self.badges[index]
@@ -230,28 +314,17 @@ class CursorOverlay:
         y -= sprite.height-1-margin if flip_y else margin
         self.image.alpha_composite(sprite, (x, y))
 
-    def draw_tools(self, draw):
-        for index, (x, y, kind) in self.tools.items():
-            x, y = self.project(x, y)
-            c = self.colors[index] if index in self.pulses else (56, 80, 111)
-            draw.rounded_rectangle((x-17, y-16, x+17, y+16), radius=5, fill=(255, 255, 255, 248),
-                                   outline=c+(130,))
-            if kind == 'text':
-                draw.line((x-7, y-7, x+7, y-7), c, width=3)
-                draw.line((x, y-7, x, y+7), c, width=3)
-                draw.line((x-4, y+7, x+4, y+7), c, width=2)
-            elif kind == 'line':
-                draw.line((x-8, y+7, x+7, y-7), c, width=2)
-                draw.line((x, y-7, x+7, y-7, x+7, y), c, width=2)
-            elif kind == 'box':
-                draw.rectangle((x-8, y-6, x+8, y+6), fill=c+(21,), outline=c, width=2)
-            else:
-                draw.ellipse((x-7, y-7, x+7, y+7), fill=c+(25,), outline=c, width=2)
-
     def snapshot(self, now):
+        # The capture client can wait for a full desktop frame between ticks.
+        # Bound visual aging per tick so a delayed frame cannot erase the arc.
+        elapsed = max(0., now-self.last_time)
+        if elapsed > 1.0:
+            for history in self.histories:
+                history.clear()
+        self.trail_clock += min(.043, elapsed) if not self.trace_mode else elapsed
         result = []
         for index, (box, bubble) in enumerate(zip(self.boxes, self.bubbles)):
-            point, trail = self.pointer_visual(index, now)
+            point, trail = self.pointer_visual(index, self.trail_clock)
             selection = hint = pulse = None
             if point is not None:
                 if box.Visible:
@@ -286,8 +359,6 @@ class CursorOverlay:
                 if 2 < w <= self.image.width * 2 and 2 < h <= self.image.height * 2:
                     picture = self.thumbnails[key].resize((w, h), Image.Resampling.BILINEAR)
                     self.image.alpha_composite(picture, (x, y))
-        if self.tools:
-            self.draw_tools(draw)
         for index, (point, trail, selection, hint, outline, pulse) in enumerate(snapshot):
             color = self.colors[index]
             if selection:
@@ -298,8 +369,7 @@ class CursorOverlay:
                     draw.line(uv, fill=color+(229,), width=max(2, round(self.unit*2.3)), joint='curve')
                 elif uv:
                     draw.point(uv[0], fill=color+(245,))
-            for start, end, opacity in trail:
-                draw.line((start, end), fill=color+(opacity,), width=1+round(opacity/84))
+            self.draw_trail(trail, color)
             if pulse:
                 (x, y), age = pulse
                 r = (1-(1-age)**3) * self.unit * 24 + 3
@@ -317,25 +387,41 @@ class CursorOverlay:
                 draw.rounded_rectangle((x, y, x+w, y+21), radius=5, fill='white', outline=color+(232,))
                 draw.text((x+7, y+10), caption, font=self.font, fill=color, anchor='lm')
                 occupied.append((x, y, x+w, y+21))
+        owner = self.ribbon.owner if self.ribbon else None
         if not self.arriving:
             for i in self.badges:
-                if snapshot[i][0] is not None:
+                if i != owner and snapshot[i][0] is not None:
                     self.draw_badge(i, *snapshot[i][0], occupied)
         for i in reversed(range(len(snapshot))):
             point, pulse = snapshot[i][0], snapshot[i][-1]
-            if point is not None:
+            if point is not None and i != owner:
                 self.draw_arrow(i, point, bool(pulse and pulse[1] < .25))
+        if owner is not None:
+            point, pulse = snapshot[owner][0], snapshot[owner][-1]
+            if point is not None:
+                self.draw_arrow(owner, point, bool(pulse and pulse[1] < .25))
 
     def publish(self, pacer=None):
         for visible in (False, True):
             names = tuple(name for name, value in self.pending_visibility.items() if value == visible)
-            if names:
-                self.shape_range(names).Visible = -1 if visible else 0
+            if not names:
+                continue
+            value = -1 if visible else 0
+            if len(names) == 1 and names[0] in self.native_by_key:
+                self.native_by_key[names[0]].Visible = value
+            else:
+                try:
+                    self.shape_range(names).Visible = value
+                except Exception:
+                    if not all(name in self.native_by_key for name in names):
+                        raise
+                    for name in names:
+                        self.native_by_key[name].Visible = value
         self.pending_visibility.clear()
         now = time.perf_counter()
         snapshot = self.snapshot(now)
         self.last_time = now
-        if snapshot == self.last_snapshot and not self.tools:
+        if snapshot == self.last_snapshot:
             return
         self.paint(snapshot)
         points = [item[0] for item in snapshot]
@@ -349,6 +435,8 @@ class CursorOverlay:
                 snapshot = self.snapshot(now)
                 self.paint(snapshot)
         if self.surface is None:
+            if self.editor is not None or self.set_picture is None:
+                raise RuntimeError('Live PowerPoint editing requires an active editor')
             path = Path(self.directory.name) / f'frame-{self.frame:06d}.png'
             self.image.save(path, compress_level=1)
             self.set_picture(str(path))
@@ -364,4 +452,5 @@ class CursorOverlay:
 
     def close(self):
         self.detach()
+        self.native_by_key.clear()
         self.directory.cleanup()

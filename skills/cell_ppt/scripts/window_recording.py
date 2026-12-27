@@ -1,8 +1,11 @@
 """Capture only the bound PowerPoint window; never fall back to desktop pixels."""
+
 import subprocess
 import threading
 import time
 from pathlib import Path
+
+from recording_layers import RecordingLayers, frame_bounds
 
 
 def matches_preview_title(title, path):
@@ -24,7 +27,7 @@ def bound_window(info, state, gui, process):
 
 
 class WindowRecorder:
-    def __init__(self, ffmpeg, hwnd, root):
+    def __init__(self, ffmpeg, hwnd, root, binding):
         import cv2
         import numpy as np
         import win32gui
@@ -37,14 +40,14 @@ class WindowRecorder:
         self.stopping = threading.Event()
         self.control = self.encoder = self.writer = self.log = None
         self.returncode = None
-        title = win32gui.GetWindowText(hwnd)
-        # Version 1.5 binds by a title substring. Require an unambiguous match first.
-        matches = []
-        win32gui.EnumWindows(lambda h, _: matches.append(h) if title in win32gui.GetWindowText(h) else None, None)
-        if not title or matches != [hwnd]:
-            raise RuntimeError("Ambiguous PowerPoint capture window")
-        capture = WindowsCapture(cursor_capture=False, draw_border=False,
-            secondary_window=False, minimum_update_interval=50, window_name=title)
+        self.layers = RecordingLayers(root, binding)
+        capture = WindowsCapture(
+            window_hwnd=hwnd,
+            cursor_capture=False,
+            draw_border=False,
+            secondary_window=False,
+            minimum_update_interval=50,
+        )
         self.capture = capture
 
         @capture.event
@@ -56,8 +59,9 @@ class WindowRecorder:
                 resized = cv2.resize(frame.frame_buffer[:, :, :3], (w, h))
                 pixels = np.zeros((1080, 1920, 3), dtype=np.uint8)
                 x, y = (1920 - w) // 2, (1080 - h) // 2
-                pixels[y:y+h, x:x+w] = resized
-                self.latest = pixels.tobytes()
+                pixels[y : y + h, x : x + w] = resized
+                bounds = frame_bounds(win32gui.GetWindowRect(hwnd), frame.width, frame.height)
+                self.latest = pixels, (x, y, w, h), bounds
                 self.ready.set()
             except Exception as error:
                 self.error = error
@@ -75,14 +79,47 @@ class WindowRecorder:
                 raise RuntimeError(f"No usable PowerPoint window frames: {self.error}")
             root = Path(root)
             self.log = (root / "recording.log").open("wb")
-            self.encoder = subprocess.Popen([
-                ffmpeg, "-hide_banner", "-nostats", "-f", "rawvideo", "-pix_fmt", "bgr24",
-                "-video_size", "1920x1080", "-framerate", "20", "-i", "pipe:0", "-an",
-                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-                "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+frag_keyframe+empty_moov",
-                "-g", "40", "-flush_packets", "1", "-progress", str(root / "recording-progress.txt"),
-                str(root / "PPT-output.mp4")], stdin=subprocess.PIPE, stdout=self.log, stderr=self.log,
-                creationflags=subprocess.CREATE_NO_WINDOW)
+            self.encoder = subprocess.Popen(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-nostats",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "bgr24",
+                    "-video_size",
+                    "1920x1080",
+                    "-framerate",
+                    "20",
+                    "-i",
+                    "pipe:0",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-crf",
+                    "23",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+frag_keyframe+empty_moov",
+                    "-g",
+                    "40",
+                    "-flush_packets",
+                    "1",
+                    "-progress",
+                    str(root / "recording-progress.txt"),
+                    str(root / "PPT-output.mp4"),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=self.log,
+                stderr=self.log,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
             self.writer = threading.Thread(target=self._write_frames, daemon=True)
             self.writer.start()
         except Exception:
@@ -93,7 +130,8 @@ class WindowRecorder:
         deadline = time.monotonic()
         try:
             while not self.stopping.is_set():
-                self.encoder.stdin.write(self.latest)
+                frame = self.layers.render(*self.latest)
+                self.encoder.stdin.write(frame.data)
                 self.frames += 1
                 deadline += 0.05
                 self.stopping.wait(max(0, deadline - time.monotonic()))
@@ -113,7 +151,10 @@ class WindowRecorder:
             if self.writer.is_alive() and self.encoder:
                 self.encoder.kill()
                 self.writer.join(timeout=5)
-                self.error = self.error or RuntimeError("Recording encoder stopped accepting frames")
+                self.error = self.error or RuntimeError(
+                    "Recording encoder stopped accepting frames"
+                )
+        self.layers.close()
         if self.control:
             self.control.stop()
             self.control = None

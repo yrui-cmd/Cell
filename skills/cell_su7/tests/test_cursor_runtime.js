@@ -45,7 +45,7 @@ function container() {
           placedItems: [], compoundPathItems: []};
 }
 
-function fixture(mode, count = 14, cancelAt = Infinity) {
+function fixture(mode, count = 14, cancelAt = Infinity, startWith = 'path') {
   const layers = collection(container);
   const base = layers.add();
   base.name = 'native';
@@ -65,6 +65,8 @@ function fixture(mode, count = 14, cancelAt = Infinity) {
     return {kind:'path', objectName, paintParts:[{filled:true, fillColor:[5,15,25], opacity:100}],
       subpaths:[{closed:true, points:[[x,y],[x+22,y],[x+22,y+12]].map(anchor)}]};
   });
+  if (startWith==='text') atoms.reverse();
+  if (startWith==='line') atoms[0].paintParts[0]={stroked:true, strokeColor:[4,5,6], strokeWidth:1, opacity:100};
   const contours = atoms.map(atom => {
     if (atom.kind === 'text') return [];
     const [x,y] = atom.subpaths[0].points[0].a;
@@ -75,7 +77,7 @@ function fixture(mode, count = 14, cancelAt = Infinity) {
     batches:[{group_name:'work',atom_indices:atoms.map((a,i)=>i)}]},
     geometry:{sourceSha256:'sample', contours, display:{widthMm:300, heightMm:190, basis:'test'}},
     batch:{atoms, viewBox:[0,0,700,440]}};
-  const frames = [], labels = new Set();
+  const frames = [], labels = new Set(), menuFrames = [], tails = [];
   let clock = 0, mark = 0;
   class File {
     constructor(key) {this.key = key;}
@@ -87,6 +89,7 @@ function fixture(mode, count = 14, cancelAt = Infinity) {
   }
   const env = vm.createContext({
     File, RGBColor:function(){}, PointType:{CORNER:1}, Justification:{LEFT:0},
+    StrokeCap:{BUTTENDCAP:0}, StrokeJoin:{MITERENDJOIN:0},
     ElementPlacement:{}, ZOrderMethod:{}, $:{
       evalFile(file) {return vm.runInContext(read(file.key), env);},
       gc(){}, sleep(ms){clock += ms;},
@@ -94,8 +97,24 @@ function fixture(mode, count = 14, cancelAt = Infinity) {
     },
     app:{documents:[doc],activeDocument:doc, textFonts:[], redraw(){
       clock += 1;
-      const markers = layers.slice(1).flatMap(l => l.groupItems.filter(g => !g.hidden &&
-        g.pathItems.length >= 4));
+      const groups = layers.slice(1).flatMap(l => l.groupItems.filter(g => !g.hidden));
+      const menus = groups.filter(g => g.name === 'SU7_TOOL_MENU');
+      const markers = groups.filter(g => !String(g.name).startsWith('SU7_TOOL_') &&
+        g.pathItems.length >= 4);
+      const tab = groups.find(g => g.name === 'SU7_TOOL_BAR');
+      menuFrames.push({tabs:tab?.textFrames.map(t=>t.contents), rows:menus[0]?.textFrames.map(t=>t.contents)});
+      assert(menus.length <= 1);
+      for (const m of markers) {
+        if (!m.pathItems[0].hidden) {
+          const pieces = m.pathItems.slice(0,3);
+          for (let j=1;j<3;j++) {
+            assert.deepEqual(pieces[j-1].coords.at(-1), pieces[j].coords[0]);
+            assert(pieces[j-1].opacity < pieces[j].opacity);
+            assert(pieces[j-1].strokeWidth < pieces[j].strokeWidth);
+          }
+          tails.push(pieces.reduce((sum,p)=>sum+p.coords.length-1,0));
+        }
+      }
       for (const m of markers) for (const t of m.textFrames) labels.add(t.contents);
       frames.push(markers.map(m => m.pathItems.at(-1).coords[0]));
     }},
@@ -111,7 +130,7 @@ function fixture(mode, count = 14, cancelAt = Infinity) {
     assert.equal(doc.activeLayer, base);
     return status;
   }
-  return {run, doc, frames, labels, env};
+  return {run, doc, frames, labels, env, menuFrames, tails};
 }
 
 for (const mode of ['draw','trace']) {
@@ -122,9 +141,17 @@ for (const mode of ['draw','trace']) {
   assert.deepEqual([...f.labels].sort(), ['AI 01','AI 02','AI 03']);
   assert.equal(f.frames.at(-1).length, 0);
   if (mode === 'trace') {
+    assert(!f.menuFrames.some(m=>m.tabs || m.rows));
     assert(+result.match(/peak_cm_s=([\d.]+)/)[1] <= 3.00001);
     assert(new Set(f.frames[0].map(p=>p.join(','))).size > 1);
   } else {
+    assert.deepEqual(f.menuFrames[0].tabs,['SU7','Path','Stroke','Type']);
+    assert(!f.menuFrames[0].rows);
+    const open=f.menuFrames.findIndex(m=>m.rows);
+    assert(open>0 && f.frames[open][0][1] > 460);
+    assert.deepEqual(f.menuFrames[open].rows,['Draw path','Fill','Outline']);
+    assert(!f.menuFrames.at(-1).tabs && !f.menuFrames.at(-1).rows);
+    assert(Math.max(...f.tails) >= 16);
     assert(f.frames[0].every(p=>p[0] === 375 && p[1] === 250));
     assert(f.frames.some(frame => frame.length === 2));
   }
@@ -142,4 +169,14 @@ for (const mode of ['draw','trace']) {
   assert.match(sparse.run(), /^OK\|.*created=1/);
   assert.deepEqual([...sparse.labels], ['AI 01']);
 }
-console.log('Illustrator cursor runtime passed for quick, trace, sparse, resume and cancel.');
+for (const [type, label] of [['text','Point type'],['line','Line']]) {
+  const f=fixture('draw',2,Infinity,type);
+  assert.match(f.run(), /^OK\|.*created=2/);
+  assert(f.menuFrames.some(m=>m.rows?.includes(label)));
+}
+const duringMenu=fixture('draw',14,15);
+assert.match(duringMenu.run(), /Presentation stopped/);
+assert(duringMenu.menuFrames.some(m=>m.rows));
+assert(!duringMenu.menuFrames.at(-1).tabs);
+assert.equal(duringMenu.frames.at(-1).length,0);
+console.log('Illustrator cursor runtime passed for menu, trails, quick, trace, sparse, resume and cancel.');

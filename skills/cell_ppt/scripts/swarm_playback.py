@@ -1,31 +1,205 @@
-"""Native PowerPoint swarm preview. Simulated pointers, no system mouse or IME input.
+"""Windows desktop replay for cell_ppt, derived from the SU7 0.4.21 live editor.
 
-Runs only the isolated, already-hidden copy supplied by play-elements. No API calls,
-recording, order creation, timers or modifications to the received source file.
+The manifest identifies the isolated copy, pages and native shapes. No image
+recognition, network access or separate SU7 installation is needed.
 """
 
 import json
+import math
+import os
+import sys
 import time
-from pathlib import Path
-from hashlib import sha256
 from contextlib import contextmanager
-from pptx import Presentation
+from hashlib import sha256
+from pathlib import Path
+from typing import NamedTuple
 
-COLORS = [
-    "0284C7",
-    "7C3AED",
-    "16A34A",
-    "EA580C",
-    "DB2777",
-    "0891B2",
-    "4F46E5",
-    "CA8A04",
-    "0D9488",
-    "BE123C",
-]
-GRAPHIC_WORKERS = 4
-TEXT_WORKERS = 6
-FRAME_DELAY = 0.012
+from pptx import Presentation
+from pptx.util import Pt
+
+from cursor_overlay import CursorOverlay
+from cursor_ribbon import Action, OfficeBridge, Ribbon, catalog
+from powerpoint_drawing import Drawing
+from swarm_motion import COLORS, FRAMES_PER_SECOND, ease, flight, frame_budget, leaders
+from window_recording import matches_preview_title
+
+WORKER_COUNT = len(COLORS)
+FRAME_DELAY = 1 / FRAMES_PER_SECOND
+
+
+class PreparedPage(NamedTuple):
+    texts: dict
+    graphics: dict
+    info: dict
+    clones: dict
+    frame_ids: set
+    presenter: CursorOverlay
+    text_steps: dict
+    shape_keys: dict
+    clone_keys: dict
+    connectors: dict
+    actions: dict
+
+
+def cache_text_steps(source, full):
+    """Cache character positions while the native text still has its original layout."""
+    text = source.TextFrame.TextRange
+    steps = []
+    for offset, units, char, _ in character_steps(full):
+        bounds = text.Characters(offset, units)
+        x = float(bounds.BoundLeft) + float(bounds.BoundWidth)
+        y = float(bounds.BoundTop) + float(bounds.BoundHeight) * 0.71
+        steps.append((char, x, y))
+    return steps
+
+
+def split_path_sequence(sequence):
+    """Split source order into twelve contiguous, nearly equal slices."""
+    parts = []
+    for index in range(WORKER_COUNT):
+        start = index * len(sequence) // WORKER_COUNT
+        stop = (index + 1) * len(sequence) // WORKER_COUNT
+        parts.append(sequence[start:stop])
+    return parts
+
+
+def preview_has_focus(gui, preview_hwnd):
+    if not gui.IsWindow(preview_hwnd):
+        raise RuntimeError("The PowerPoint preview window was closed")
+    foreground = gui.GetForegroundWindow()
+    if not foreground:
+        return False
+    try:
+        return gui.GetAncestor(foreground, 2) == preview_hwnd and not gui.IsIconic(preview_hwnd)
+    except Exception as error:
+        if error.args and error.args[0] == 1400:
+            return False
+        raise
+
+
+def fit_preview(window):
+    """Set the editor layout once, before any pointers or native edits appear."""
+    # Narrow only a wide thumbnail pane. Respect a smaller or collapsed
+    # pane, even when playing a previous copy again.
+    try:
+        if window.SplitHorizontal > 8:
+            window.SplitHorizontal = 8
+            time.sleep(0.12)
+    except Exception:
+        # Some Office layouts do not expose a resizable thumbnail pane.
+        pass
+    window.View.ZoomToFit = True
+    fitted_zoom = window.View.Zoom
+    window.View.ZoomToFit = False
+    # Leave a small margin for real selection handles on all four sides.
+    window.View.Zoom = max(10, round(fitted_zoom * 0.96))
+
+
+def configure_preview_window(app, window):
+    """Keep the thumbnail pane, the Home ribbon and the editable page visible."""
+    window.Activate()
+    app.WindowState = 3
+    window.WindowState = 3
+    # Normal editor view exposes both the native ribbon and the slide pane.
+    for control in ("HideRibbon", "MinimizeRibbon"):
+        try:
+            if app.CommandBars.GetPressedMso(control):
+                app.CommandBars.ExecuteMso(control)
+                time.sleep(0.18)
+        except Exception:
+            # Older Office versions may omit one of these controls.
+            pass
+    window.ViewType = 9
+    app.WindowState = 3
+    window.WindowState = 3
+    time.sleep(0.24)
+    try:
+        window.Panes.Item(2).Activate()
+    except Exception:
+        pass
+    fit_preview(window)
+    time.sleep(0.20)
+
+
+def request_preview_foreground(window, gui, hwnd):
+    """Try once at startup; Windows may require a user or desktop-tool activation."""
+    window.Activate()
+    try:
+        gui.SetForegroundWindow(hwnd)
+    except gui.error:
+        pass
+
+
+def wait_for_start(gate, cancel, timeout=900):
+    deadline = time.monotonic() + timeout
+    while not gate.exists():
+        if cancel.exists():
+            raise RuntimeError("Playback cancelled before starting")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Playback start signal did not arrive")
+        time.sleep(0.05)
+
+
+def is_frame_shape(shape):
+    """Recognize native rectangles, including rounded rectangles from SVG tracing."""
+    if int(shape.shape_type) in {3, 6, 11, 13, 19, 28, 29}:
+        return True
+    geometry = shape._element.find(
+        "{http://schemas.openxmlformats.org/presentationml/2006/main}spPr"
+    )
+    if geometry is None:
+        return False
+    drawing = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    if int(shape.shape_type) == 17:
+        fill = any(
+            geometry.find(drawing + kind) is not None
+            for kind in ("solidFill", "gradFill", "pattFill", "blipFill")
+        )
+        line = geometry.find(drawing + "ln")
+        return fill or (line is not None and line.find(drawing + "noFill") is None)
+    preset = geometry.find(drawing + "prstGeom")
+    if preset is not None and "rect" in preset.get("prst", "").lower():
+        return True
+    if (
+        shape.has_text_frame
+        and shape.text.strip()
+        and getattr(getattr(shape, "fill", None), "type", None) is not None
+    ):
+        return True
+    paths = geometry.findall(drawing + "custGeom/" + drawing + "pathLst/" + drawing + "path")
+    if len(paths) != 1:
+        return False
+    commands = list(paths[0])
+    if not 5 <= len(commands) <= 48 or commands[-1].tag != drawing + "close":
+        return False
+    horizontal = vertical = False
+    previous = None
+    all_points = paths[0].findall(".//" + drawing + "pt")
+    if not all_points:
+        return False
+    extent_x = max(int(point.get("x")) for point in all_points) - min(
+        int(point.get("x")) for point in all_points
+    )
+    extent_y = max(int(point.get("y")) for point in all_points) - min(
+        int(point.get("y")) for point in all_points
+    )
+    for command in commands:
+        points = command.findall(drawing + "pt")
+        if not points:
+            continue
+        coordinates = [tuple(int(point.get(key)) for key in ("x", "y")) for point in points]
+        point = coordinates[-1]
+        if command.tag in {drawing + "lnTo", drawing + "cubicBezTo"} and previous is not None:
+            horizontal |= (
+                all(abs(value[1] - previous[1]) <= extent_y * 0.015 for value in coordinates)
+                and abs(point[0] - previous[0]) >= extent_x * 0.05
+            )
+            vertical |= (
+                all(abs(value[0] - previous[0]) <= extent_x * 0.015 for value in coordinates)
+                and abs(point[1] - previous[1]) >= extent_y * 0.05
+            )
+        previous = point
+    return horizontal and vertical
 
 
 BUSY_ERRORS = {-2147418111, -2147417846}
@@ -38,10 +212,7 @@ def com_retry(action, timeout=8.0):
         try:
             return action()
         except Exception as error:
-            if (
-                getattr(error, "hresult", None) not in BUSY_ERRORS
-                or time.monotonic() >= deadline
-            ):
+            if getattr(error, "hresult", None) not in BUSY_ERRORS or time.monotonic() >= deadline:
                 raise
             time.sleep(0.04)
 
@@ -72,10 +243,6 @@ class ComObject:
 
 def wrap_com(value):
     return ComObject(value) if hasattr(value, "_oleobj_") else value
-
-
-def rgb(h):
-    return int(h[:2], 16) + (int(h[2:4], 16) << 8) + (int(h[4:], 16) << 16)
 
 
 def character_steps(text):
@@ -173,213 +340,434 @@ def exclusive_playback():
         win32api.CloseHandle(handle)
 
 
-def prepare_page(slide, shapes, W, H, helpers):
-    """Build helpers while the presentation has no window, never on page entry."""
-    # Cache COM properties once. Keep all geometry inside the slide bounds.
-    texts, graphics, info, clones = [], [], {}, {}
-    paste_assets = set()
-    for shape in shapes:
+def slide_plan(presentation, targets):
+    """Match the manifest's visible shapes without changing slide reading order."""
+    frames, connectors = {}, {}
+    for slide in presentation.slides:
+        page = str(slide.slide_id)
+        ids = set(targets.get(page, ()))
+        frames[page], connectors[page] = set(), {}
+        for shape in slide.shapes:
+            sid = shape.shape_id
+            if sid not in ids:
+                continue
+            if shape.shape_type == 9:
+                preset = shape._element.find("{*}spPr/{*}prstGeom")
+                if (
+                    preset is not None
+                    and preset.get("prst") in ("line", "straightConnector1")
+                    and not shape.rotation
+                ):
+                    # python-pptx resolves both flip flags in the endpoint properties.
+                    connectors[page][sid] = (
+                        (shape.begin_x / Pt(1), shape.begin_y / Pt(1)),
+                        (shape.end_x / Pt(1), shape.end_y / Pt(1)),
+                    )
+                continue
+            if shape.width is None or shape.height is None:
+                continue
+            if shape.width >= Pt(12) and shape.height >= Pt(3) and is_frame_shape(shape):
+                frames[page].add(sid)
+    return frames, connectors
+
+
+def prepare_page(slide, shapes, W, H, helpers, frame_ids, connectors, actions):
+    """Create native text helpers before displaying the first page."""
+    texts, graphics, info, clones, text_steps = {}, {}, {}, {}, {}
+    editor = Drawing(slide, helpers)
+    for ordinal, shape in enumerate(shapes, 1):
         sid = shape.Id
         x, y, w, h = map(float, (shape.Left, shape.Top, shape.Width, shape.Height))
         text = (
-            shape.TextFrame.TextRange.Text
-            if shape.HasTextFrame and shape.TextFrame.HasText
-            else ""
+            shape.TextFrame.TextRange.Text if shape.HasTextFrame and shape.TextFrame.HasText else ""
         )
-        info[sid] = (x, y, w, h, shape.ZOrderPosition, text)
+        info[sid] = (x, y, w, h, ordinal, text)
         if text.strip():
-            texts.append(shape)
+            texts[sid] = shape
             clone = shape.Duplicate().Item(1)
             helpers.append(clone)
             clone.Visible = 0
             clone.Left, clone.Top = x, y
-            clone.TextFrame2.TextRange.Font.Fill.Transparency = 1.0
             clones[sid] = clone
-        else:
-            graphics.append(shape)
-            # Pictures, linked pictures, grouped illustrations, charts/tables and SVGs.
-            if int(shape.Type) in {3, 6, 11, 13, 19, 28, 29}:
-                paste_assets.add(sid)
-    pointers, bubbles = [], []
-    for i, color in enumerate(COLORS):
-        f = slide.Shapes.BuildFreeform(0, 0, 0)
-        for a, b in [(0, 17), (4, 13), (8, 21), (12, 19), (8, 11), (16, 11), (0, 0)]:
-            f.AddNodes(0, 0, a, b)
-        c = f.ConvertToShape()
-        c.Visible = 0
-        c.Name = f"SwarmPointer{i}"
-        c.Fill.ForeColor.RGB = rgb(color)
-        c.Line.ForeColor.RGB = rgb("FFFFFF")
-        c.Line.Weight = 0.75
-        c.Left, c.Top = W * 0.5 + i * 12, H - 24
-        pointers.append(c)
-        helpers.append(c)
-        b = slide.Shapes.AddTextbox(1, 0, 0, 88, 22)
-        b.Visible = 0
-        b.Name = f"SwarmPinyin{i}"
-        b.Fill.Visible = -1
-        b.Fill.ForeColor.RGB = rgb("FFFFFF")
-        b.Line.Visible = -1
-        b.Line.ForeColor.RGB = rgb(color)
-        b.TextFrame.TextRange.Font.Size = 13
-        b.TextFrame.TextRange.Font.Color.RGB = rgb(color)
-        b.TextFrame.MarginTop = 1
-        b.TextFrame.MarginBottom = 1
-        bubbles.append(b)
-        helpers.append(b)
-    return texts, graphics, info, clones, paste_assets, pointers, bubbles
+            text_steps[sid] = cache_text_steps(shape, text)
+            editor.prepare_text(sid, shape, clone)
+        if not text.strip() or sid in frame_ids:
+            graphics[sid] = shape
+    # PowerPoint recalculates its viewport the first time an overhanging
+    # title has a non-empty line. Reserve its real text bounds, without
+    # visible ink, before fitting the editor. A blank rectangle cannot
+    # reserve line metrics. Remove the helper with the other drafts.
+    for sid, source in texts.items():
+        x, y, w, h = info[sid][:4]
+        if x >= 0 and y >= 0 and x + w <= W and y + h <= H:
+            continue
+        marker = source.Duplicate().Item(1)
+        helpers.append(marker)
+        marker.Name = "PPT_EditorBounds"
+        marker.Left, marker.Top = x, y
+        marker.Line.Visible = 0
+        marker.Fill.Visible = 0
+        marker.Shadow.Visible = 0
+        marker.TextFrame2.TextRange.Font.Fill.Transparency = 1.0
+        marker.Visible = -1
+    presenter = CursorOverlay(slide, W, H, COLORS)
+    presenter.editor = editor
+    shapes = {**graphics, **texts}
+    # ZOrderPosition can include members of nested groups. Shapes.Range needs
+    # the top-level collection indices, including the temporary text clones.
+    positions = {item.Id: n for n, item in enumerate(slide.Shapes, 1)}
+    shape_keys = {sid: positions[sid] for sid in shapes}
+    clone_keys = {sid: positions[clone.Id] for sid, clone in clones.items()}
+    presenter.native_by_key = {positions[s.Id]: s for s in (*shapes.values(), *clones.values())}
+    return PreparedPage(
+        texts,
+        graphics,
+        info,
+        clones,
+        frame_ids,
+        presenter,
+        text_steps,
+        shape_keys,
+        clone_keys,
+        connectors,
+        actions,
+    )
 
 
 def page_stream(prepared, W, H, helpers, metrics):
-    import win32com.client
+    texts, graphics, info = prepared.texts, prepared.graphics, prepared.info
+    clones, frame_ids = prepared.clones, prepared.frame_ids
+    cues = prepared.presenter
+    editor, ribbon, pointers = cues.editor, cues.ribbon, cues.pointers
+    graphic_ids = sorted(graphics, key=lambda sid: info[sid][4])
+    ordered_ids = sorted(info, key=lambda sid: info[sid][4])
+    path_parts = split_path_sequence(ordered_ids)
+    cues.style(leaders(path_parts, set(texts)))
+    travel_steps, drag_steps = frame_budget(len(ordered_ids))
+    connectors, actions = prepared.connectors, prepared.actions
+    unit = min(W, H) / 540
+    small_slide = len(ordered_ids) <= 72
+    # A table or an image gives a more informative first tool than a
+    # page-sized backdrop. Do not make the remaining workers wait for it.
+    starters = [part[0] for part in path_parts if part and part[0] in graphics]
+    preferred = next(
+        (
+            sid
+            for kind in ("table", "image")
+            for sid in starters
+            if sid in actions and actions[sid][0].tool == kind
+        ),
+        None,
+    )
+    if preferred is None:
+        preferred = next(
+            (sid for sid in starters if info[sid][2] * info[sid][3] < W * H * 0.86), None
+        )
+    departures = set()
+    tick = 0
 
-    texts, graphics, info, clones, paste_assets, pointers, bubbles = prepared
-    graphics.sort(key=lambda s: info[s.Id][4])
-    tq, loads = [[] for _ in range(TEXT_WORKERS)], [0] * TEXT_WORKERS
-    for shape in texts:
-        lane = min(range(TEXT_WORKERS), key=lambda i: loads[i])
-        tq[lane].append(shape)
-        loads[lane] += len(info[shape.Id][5])
-    gq = [graphics[i::GRAPHIC_WORKERS] for i in range(GRAPHIC_WORKERS)]
+    def click(i):
+        cues.click(i)
+
+    def move_to(i, target, steps, *, menu=False):
+        # Native geometry always owns the tip at touchdown. Only free travel bows.
+        pointer = pointers[i]
+        start = (float(pointer.Left), float(pointer.Top))
+        head = cues.headroom / cues.scale
+        left = cues.leftroom / cues.scale
+        right = cues.rightroom / cues.scale
+        point = (
+            max(-left if menu else 0.0, min(W + (right if menu else 0.0), target[0])),
+            max(-head if menu else 0.0, min(H, target[1])),
+        )
+        pointer.Visible = -1
+        opening = i in departures
+        departures.discard(i)
+        if opening:
+            steps = max(steps, 27 + (i * 5) % 10)
+        distance = math.dist(start, point)
+        if distance > 0.12 * max(W, H):
+            steps = max(steps, 6)
+        start_above = (start[0] + left, start[1] + head)
+        end_above = (point[0] + left, point[1] + head)
+
+        def at(t):
+            if menu and ribbon.stage == "hover":
+                q = ease(t)
+                dx, dy = point[0] - start[0], point[1] - start[1]
+                # Sweep through the list, keeping the tip inside the dropdown.
+                return (
+                    start[0] + dx * q + min(12 / cues.scale, abs(dy) * 0.09) * 4 * q * (1 - q),
+                    start[1] + dy * q,
+                )
+            x, y = flight(start_above, end_above, i, t, W + left + right, H + head, opening=opening)
+            return x - left, y - head
+
+        samples = min(10, max(1, math.ceil(distance * cues.scale / (steps * 17))))
+        for n in range(1, steps + 1):
+            if samples > 1:
+                cues.routes[i] = [at((n - 1 + k / samples) / steps) for k in range(1, samples)]
+            pointer.Left, pointer.Top = at(n / steps) if n < steps else point
+            yield
+
+    def choose_tool(i, sid, *, text=False):
+        if ribbon is None or cues.surface is None:
+            return False
+        if not ribbon.visits and preferred is not None and tick <= 2 and sid != preferred:
+            return False
+        if ribbon.visits >= 3 and sum(bool(p.Visible) for p in pointers) < 2:
+            return False
+        if sid in actions:
+            action = actions[sid][int(text)]
+        elif text:
+            action = Action("text")
+        elif sid in connectors:
+            action = Action("line", 1)
+        elif sid in frame_ids:
+            action = Action("image", 0)
+        else:
+            action = Action("shape", ("path", ""))
+        if not ribbon.reserve(i, action, tick):
+            return False
+        try:
+            if text:
+                if not editor.select(clones[sid]):
+                    return False
+            elif ribbon.tool in ("fill", "outline"):
+                x, y = info[sid][:2]
+                obj = editor.begin(sid, graphics[sid], x, y, sid in clones)
+                if not editor.select(obj):
+                    return False
+            yield from move_to(i, cues.screen_point(ribbon.button()), 23, menu=True)
+            destination = ribbon.open()
+            if not destination:
+                return True
+            cues.surface.track_popup(ribbon.bridge.popup)
+            click(i)
+            visits = metrics.setdefault("menu_actions", {})
+            visits[ribbon.tool] = visits.get(ribbon.tool, 0) + 1
+            for _ in range(5):
+                yield
+            if not ribbon.bridge.popup:
+                return True
+            ribbon.stage = "hover"
+            yield from move_to(i, cues.screen_point(destination), 19, menu=True)
+            # Apply only exact values on the verified scratch object.
+            if ribbon.target_size or ribbon.target_white is not None:
+                if ribbon.apply_exact(editor.owns_selection()):
+                    click(i)
+            for _ in range(10):
+                yield
+            return True
+        finally:
+            ribbon.close(tick)
+            if cues.surface:
+                cues.surface.track_popup(None)
+            editor.unselect()
+
+    def launch():
+        active = [i for i, part in enumerate(path_parts) if part]
+        if not active:
+            return
+        cues.arriving = True
+        departures.update(active)
+        for i in active:
+            ptr = pointers[i]
+            ptr.Left, ptr.Top = W * 0.50, H * 0.51
+            ptr.Visible = -1
+        metrics.update(launch_workers=len(active), lead_workers=len(cues.badges))
+        cues.publish()
+        yield
+
+    def show_shape(sid, visible=True, clone=False):
+        keys = prepared.clone_keys if clone else prepared.shape_keys
+        cues.show(keys[sid], visible)
+
+    metrics.update(
+        partition_count=WORKER_COUNT,
+        partition_sizes=[len(part) for part in path_parts],
+        max_active_workers=0,
+    )
     drawn, active_kind = set(), {}
     parallel_text_frames = parallel_frames = 0
 
-    def motion(c, tx, ty, steps=2):
-        c.Visible = -1
-        x0, y0 = float(c.Left), float(c.Top)
+    def reveal_graphic(sid):
+        # A text-bearing frame keeps its hidden-text clone until typing ends.
+        show_shape(sid, clone=sid in clones)
+        drawn.add(sid)
+
+    def draw_connector(i, sid, steps_to_start):
+        pointer = pointers[i]
+        origin, end = connectors[sid]
+        yield from move_to(i, origin, steps_to_start)
+        click(i)
+        editor.begin(sid, graphics[sid], *origin)
+        steps = max(5, drag_steps)
         for n in range(1, steps + 1):
-            q = n / steps
-            q = q * q * (3 - 2 * q)
-            c.Left = x0 + (tx - x0) * q
-            c.Top = y0 + (ty - y0) * q
+            amount = ease(n / steps)
+            point = tuple(a + (b - a) * amount for a, b in zip(origin, end))
+            pointer.Left, pointer.Top = point
+            editor.extend_line(sid, origin, point)
             yield
+        click(i)
+        metrics["drawn_connectors"] = metrics.get("drawn_connectors", 0) + 1
 
-    def graphic_worker(i, queue):
+    def draw_graphic(i, sid):
+        pointer = pointers[i]
+        active_kind[i] = "graphic"
+        x, y, sw, sh, *_ = info[sid]
+        visit = yield from choose_tool(i, sid)
+        travel = max(travel_steps, 27) if visit else travel_steps
+        if sid in connectors:
+            yield from draw_connector(i, sid, travel)
+        elif sid in frame_ids:
+            yield from move_to(i, (x, y), travel)
+            click(i)
+            left, top = max(0, x), max(0, y)
+            width = max(1, min(W, x + sw) - left)
+            height = max(1, min(H, y + sh) - top)
+            editor.begin(sid, graphics[sid], left, top, sid in clones)
+            stride = 3 if len(ordered_ids) > 72 else 1
+            for frame in range(1, drag_steps + 1):
+                progress = ease(frame / drag_steps)
+                current_w, current_h = max(1, width * progress), max(1, height * progress)
+                if frame == drag_steps or (frame + i) % stride == 0:
+                    editor.grow(sid, current_w, current_h)
+                pointer.Left, pointer.Top = min(W, left + current_w), min(H, top + current_h)
+                metrics["graphic_drag_frames"] = metrics.get("graphic_drag_frames", 0) + 1
+                yield
+            click(i)
+            metrics["dragged_graphics"] = metrics.get("dragged_graphics", 0) + 1
+        else:
+            yield from move_to(i, (x + sw / 2, y + sh / 2), travel)
+            click(i)
+        editor.finish(sid)
+        reveal_graphic(sid)
+        yield
+        if small_slide:
+            for _ in range(5):
+                yield
+        active_kind.pop(i, None)
+
+    def type_text(i, sid):
         c = pointers[i]
-        bubble = bubbles[i]
-        for s in queue:
-            active_kind[i] = "graphic"
-            x, y, sw, sh, *_ = info[s.Id]
-            yield from motion(c, x, y, steps=1)
-            if s.Id in paste_assets:
-                bubble.Left = max(0, min(W - 90, x + 18))
-                bubble.Top = max(0, min(H - 24, y - 24))
-                bubble.TextFrame.TextRange.Text = "Ctrl+V"
-                bubble.Visible = -1
-                until = time.monotonic() + 0.10
-                while time.monotonic() < until:
-                    yield
-            # Reveal the untouched native graphic once; no resize/duplicate/delete cycle.
-            s.Visible = -1
-            c.Left = min(W - 16, x + sw)
-            c.Top = min(H - 22, y + sh)
+        # Wait for overlapping background graphics to avoid text appearing on an absent card.
+        x, y, sw, sh, z, full = info[sid]
+        parents = [
+            identifier
+            for identifier in graphic_ids
+            if (
+                lambda a: a[2] > 20
+                and a[3] > 15
+                and a[4] < z
+                and a[0] <= x + 2
+                and a[1] <= y + 2
+                and a[0] + a[2] >= x + sw - 2
+                and a[1] + a[3] >= y + sh - 2
+            )(info[identifier])
+        ]
+        if sid in frame_ids:
+            parents.append(sid)
+        if i in departures and any(k not in drawn for k in parents):
+            # An early text worker can approach its label while the frame
+            # expands. It still cannot reveal a letter before its parent.
+            active_kind[i] = "waiting"
+            yield from move_to(i, (x + sw * 0.12, y + sh * 0.42), 30)
+        while any(k not in drawn for k in parents):
+            active_kind[i] = "waiting"
+            c.Visible = 0
             yield
-            drawn.add(s.Id)
-            if s.Id in paste_assets:
-                until = time.monotonic() + 0.12
-                while time.monotonic() < until:
+        active_kind[i] = "text"
+        steps = prepared.text_steps[sid]
+        if steps:
+            _, x, y = steps[0]
+        start = max(0, min(W, x)), max(0, min(H, y))
+        visit = yield from choose_tool(i, sid, text=True)
+        yield from move_to(i, start, max(travel_steps, 27) if visit else travel_steps)
+        click(i)
+        show_shape(sid, clone=True)
+        for ch, x, y in steps:
+            cx, cy = max(0, min(W, x)), max(0, min(H, y))
+            is_han = "\u4e00" <= ch <= "\u9fff"
+            if cx < c.Left - 20 * unit or abs(cy - c.Top) > 14 * unit:
+                visit = yield from choose_tool(i, sid, text=True)
+                yield from move_to(i, (cx, cy), 27 if visit else min(18, travel_steps))
+                click(i)
+            elif not small_slide:
+                c.Left, c.Top = cx, cy
+            if small_slide and ch.strip():
+                start_x, start_y = c.Left, c.Top
+                ticks = 3 if is_han else 2
+                for tick in range(1, ticks + 1):
+                    c.Left = start_x + (cx - start_x) * tick / ticks
+                    c.Top = start_y + (cy - start_y) * tick / ticks
                     yield
-                bubble.Visible = 0
-        active_kind.pop(i, None)
-        c.Visible = 0
-        bubble.Visible = 0
-
-    def text_worker(i, queue):
-        c = pointers[i]
-        b = bubbles[i]
-        for s in queue:
-            # Wait for overlapping background graphics to avoid text appearing on an absent card.
-            x, y, sw, sh, z, full = info[s.Id]
-            parents = [
-                g.Id
-                for g in graphics
-                if (
-                    lambda a: a[2] > 20
-                    and a[3] > 15
-                    and a[4] < z
-                    and a[0] <= x + 2
-                    and a[1] <= y + 2
-                    and a[0] + a[2] >= x + sw - 2
-                    and a[1] + a[3] >= y + sh - 2
-                )(info[g.Id])
-            ]
-            while any(k not in drawn for k in parents):
-                active_kind[i] = "waiting"
+            elif is_han:
                 yield
-            active_kind[i] = "text"
-            yield from motion(c, x, y, steps=1)
-            clone = clones[s.Id]
-            clone.Visible = -1
-            source_range = s.TextFrame.TextRange
-            r = clone.TextFrame2.TextRange
-            ole = r._oleobj_
-            characters_id = com_retry(lambda: ole.GetIDsOfNames("Characters"))
-            bubble_range = b.TextFrame.TextRange
-            # Reveal original characters in place; wrapping, runs, font sizes and colors stay intact.
-            for n, units, ch, py in character_steps(full):
-                bounds = source_range.Characters(n, units)
-                cx = max(
-                    0, min(W - 18, float(bounds.BoundLeft) + float(bounds.BoundWidth))
-                )
-                cy = max(0, min(H - 24, float(bounds.BoundTop)))
-                c.Left = cx
-                c.Top = cy
-                if "\u4e00" <= ch <= "\u9fff":
-                    b.Left = max(0, min(W - 90, cx))
-                    b.Top = cy + 24 if cy + 48 < H else cy - 24
-                    for k in [len(py)]:
-                        bubble_range.Text = py[:k]
-                        b.Visible = -1
-                        yield
-                # Resolve the COM properties on the actual returned interface, avoiding
-                # pywin32's cached wrapper choosing an unrelated Office collection class.
-                char_ole = com_retry(lambda: ole.InvokeTypes(
-                    characters_id, 0, 2, (9, 0), ((3, 49), (3, 49)), n, units
-                ))
-                font_ole = com_retry(lambda: char_ole.InvokeTypes(
-                    char_ole.GetIDsOfNames("Font"), 0, 2, (9, 0), ()
-                ))
-                fill_ole = com_retry(lambda: font_ole.InvokeTypes(
-                    font_ole.GetIDsOfNames("Fill"), 0, 2, (9, 0), ()
-                ))
-                com_retry(lambda: fill_ole.InvokeTypes(
-                    fill_ole.GetIDsOfNames("Transparency"), 0, 4, (24, 0), ((4, 1),), 0.0
-                ))
-                b.Visible = 0
-                yield
-            s.Visible = -1
-            clone.Visible = 0
+            c.Left, c.Top = cx, cy
+            editor.append(sid, ch)
+            yield
+        editor.verify_text(sid, full)
+        show_shape(sid)
+        show_shape(sid, visible=False, clone=True)
         active_kind.pop(i, None)
-        c.Visible = 0
-        b.Visible = 0
 
-    agents = [graphic_worker(i, gq[i]) for i in range(GRAPHIC_WORKERS)] + [
-        text_worker(i + GRAPHIC_WORKERS, tq[i]) for i in range(TEXT_WORKERS)
-    ]
+    def path_worker(i, part):
+        if not part:
+            return
+        pointers[i].Visible = -1
+        yield
+        for sid in part:
+            if sid in graphics:
+                yield from draw_graphic(i, sid)
+            if sid in texts:
+                yield from type_text(i, sid)
+        pointers[i].Visible = 0
+
+    yield from launch()
+    agents = [path_worker(index, part) for index, part in enumerate(path_parts)]
     while agents:
+        tick += 1
+        if tick > 20:
+            cues.arriving = False
         agents = advance(agents)
-        if sum(v != "waiting" for v in active_kind.values()) > 1:
+        active_workers = sum(value != "waiting" for value in active_kind.values())
+        metrics["max_active_workers"] = max(metrics["max_active_workers"], active_workers)
+        if active_workers > 1:
             parallel_frames += 1
         if sum(v == "text" for v in active_kind.values()) > 1:
             parallel_text_frames += 1
+        cues.publish()
         yield
+    metrics.update(
+        click_cues=cues.pulse_count,
+        overlay_frames=cues.frame,
+        fixed_view=True,
+        menu_visits=ribbon.visits if ribbon else 0,
+        native_size_selections=ribbon.selections if ribbon else 0,
+        native_fill_selections=ribbon.colors if ribbon else 0,
+    )
+    metrics.update(editor.report())
     # Hide only here. Delete in one final cleanup, never during typing.
     for helper in helpers:
         helper.Visible = 0
 
-    metrics.update(
-        parallel_frames=parallel_frames, parallel_text_frames=parallel_text_frames
-    )
+    metrics.update(parallel_frames=parallel_frames, parallel_text_frames=parallel_text_frames)
 
 
 def run(manifest):
     import win32com.client, win32gui
 
     # Fail before opening PowerPoint if the optional platform dependency is missing.
-    import pypinyin
+    from importlib.util import find_spec
+
+    if find_spec("pypinyin") is None:
+        raise ImportError("Install pypinyin before starting playback")
 
     manifest = Path(manifest).resolve()
     state = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    from transfer import write
+
     copy, source = Path(state["copy"]).resolve(), Path(state["source"]).resolve()
     if (
         copy.parent != manifest.parent
@@ -389,9 +777,16 @@ def run(manifest):
         raise ValueError("Invalid isolated preview copy")
     original_hash = sha256(source.read_bytes()).hexdigest()
     expected = content_signature(copy)
+    if state.get("source_sha256", original_hash) != original_hash:
+        raise ValueError("The playback source changed before opening")
+    presentation = Presentation(copy)
+    frames, connectors = slide_plan(presentation, state["targets"])
+    actions = catalog(presentation)
     helpers = {}
     metrics = {}
-    app = deck = None
+    app = deck = bridge = None
+    presenters = []
+    completed = False
     with exclusive_playback():
         try:
             app = wrap_com(win32com.client.Dispatch("PowerPoint.Application"))
@@ -401,82 +796,127 @@ def run(manifest):
             deck = app.Presentations.Open(str(copy), False, False, False)
             slides, pending = validate_targets(deck, state["targets"])
             pending = {k: v for k, v in pending.items() if v}
-            width, height = float(deck.PageSetup.SlideWidth), float(
-                deck.PageSetup.SlideHeight
-            )
+            width, height = float(deck.PageSetup.SlideWidth), float(deck.PageSetup.SlideHeight)
             prepared = {}
             for page in pending:
                 helpers[page] = []
                 metrics[page] = {}
                 prepared[page] = prepare_page(
-                    slides[page], pending[page], width, height, helpers[page]
+                    slides[page],
+                    pending[page],
+                    width,
+                    height,
+                    helpers[page],
+                    frames[page],
+                    connectors[page],
+                    actions[page],
                 )
+                presenters.append(prepared[page].presenter)
             window = deck.NewWindow()
-            window.Activate()
-            window.WindowState = 3
-            window.ViewType = 1
-            window.View.ZoomToFit = True
-            # Freeze this fitted scale before page transitions or transient text changes.
-            fitted_zoom = window.View.Zoom
-            window.View.ZoomToFit = False
-            window.View.Zoom = fitted_zoom
+            configure_preview_window(app, window)
             if pending:
                 window.View.GotoSlide(min(slides[k].SlideIndex for k in pending))
             import win32process
-            from transfer import write
-            from window_recording import matches_preview_title
+
             preview_windows = []
             win32gui.EnumWindows(
-                lambda hwnd, _: preview_windows.append(hwnd)
-                if matches_preview_title(win32gui.GetWindowText(hwnd), copy) else None,
+                lambda hwnd, _: (
+                    preview_windows.append(hwnd)
+                    if matches_preview_title(win32gui.GetWindowText(hwnd), copy)
+                    else None
+                ),
                 None,
             )
             if len(preview_windows) != 1:
                 raise RuntimeError("Cannot uniquely identify the PowerPoint preview window")
             preview_hwnd = preview_windows[0]
-            write(manifest.parent / "window-ready.json", {
-                "job_id": state["job_id"], "run_id": state["run_id"],
+            binding = {
+                "job_id": state["job_id"],
+                "run_id": state["run_id"],
                 "hwnd": preview_hwnd,
                 "pid": win32process.GetWindowThreadProcessId(preview_hwnd)[1],
-            })
-            print("ELEMENT_PLAYBACK_EDITOR_OPEN", flush=True)
+                "player_pid": os.getpid(),
+            }
+            write(manifest.parent / "window-ready.json", binding)
             if state.get("recording_gate"):
-                gate = manifest.parent / "recording.started"
+                from recording_layers import publish_layers
+
+                last_layers = None
+            request_preview_foreground(window, win32gui, preview_hwnd)
+            bridge = OfficeBridge(preview_hwnd)
+            for presenter in presenters:
+                presenter.editor.window = window
+                presenter.ribbon = Ribbon(bridge)
+            # An inactive window can remain behind another app for minutes.
+            # Start the recording handshake only when our editor is visible.
+            if state.get("recording_gate") and not preview_has_focus(win32gui, preview_hwnd):
+                print("ELEMENT_PLAYBACK_WAITING_FOR_FOREGROUND", flush=True)
                 deadline = time.monotonic() + 900
-                while not gate.exists():
+                while not preview_has_focus(win32gui, preview_hwnd):
                     if (manifest.parent / "playback.cancel").exists():
                         raise RuntimeError("Playback cancelled before recording")
                     if time.monotonic() >= deadline:
-                        raise RuntimeError(
-                            "Recording did not start; playback cancelled"
-                        )
-                    time.sleep(0.05)
+                        raise RuntimeError("PowerPoint did not receive focus")
+                    time.sleep(0.1)
+                print("ELEMENT_PLAYBACK_FOREGROUND_READY", flush=True)
+            if preview_has_focus(win32gui, preview_hwnd):
+                bridge.discover()
+            print("ELEMENT_PLAYBACK_EDITOR_OPEN", flush=True)
+            if state.get("recording_gate"):
+                wait_for_start(
+                    manifest.parent / "recording.started", manifest.parent / "playback.cancel"
+                )
             streams = {}
+            render_samples = {}
             started = time.monotonic()
             waiting = False
+            attached = None
+            window_layout = None
             last_view_check = 0.0
-            slide = window.View.Slide
             active = window
+            view = active.View
+            slide = view.Slide
+            page = str(slide.SlideID)
             while pending:
                 if (manifest.parent / "playback.cancel").exists():
                     raise RuntimeError("Playback cancelled")
-                foreground = win32gui.GetAncestor(win32gui.GetForegroundWindow(), 2)
-                if foreground != preview_hwnd or win32gui.IsIconic(preview_hwnd):
+                if not (preview_has_focus(win32gui, preview_hwnd) or (bridge and bridge.focused())):
                     if not waiting:
+                        if attached is not None:
+                            attached.detach()
+                            attached = None
                         print("ELEMENT_PLAYBACK_WAITING_FOR_FOREGROUND", flush=True)
                         waiting = True
                     time.sleep(0.1)
                     continue
                 if waiting:
+                    # A focus change may rebind the surface but must never move the view.
                     print("ELEMENT_PLAYBACK_FOREGROUND_READY", flush=True)
                     waiting = False
+                    last_view_check = 0.0
                 if time.monotonic() - last_view_check > 0.25:
-                    slide = active.View.Slide
+                    view = active.View
+                    slide = view.Slide
+                    page = str(slide.SlideID)
+                    layout = (win32gui.GetWindowRect(preview_hwnd), view.Zoom)
+                    if window_layout != layout and attached is not None:
+                        attached.detach()
+                        attached = None
+                    window_layout = layout
                     last_view_check = time.monotonic()
-                page = str(slide.SlideID)
                 if page not in pending:
+                    if attached is not None:
+                        attached.detach()
+                        attached = None
                     time.sleep(0.1)
                     continue
+                if attached is not prepared[page].presenter:
+                    if attached is not None:
+                        attached.detach()
+                    attached = prepared[page].presenter
+                    if bridge and (not bridge.buttons or attached.frame):
+                        bridge.discover()
+                    attached.attach(preview_hwnd, active)
                 if page not in streams:
                     streams[page] = page_stream(
                         prepared[page],
@@ -489,9 +929,17 @@ def run(manifest):
                         f"ELEMENT_PLAYBACK_PAGE_BEGIN|{slide.SlideIndex}|{int((time.monotonic()-started)*1000)}",
                         flush=True,
                     )
+                frame_started = time.perf_counter()
                 try:
                     next(streams[page])
+                    if state.get("recording_gate"):
+                        last_layers = publish_layers(
+                            manifest.parent, binding, attached.surface, last_layers
+                        )
+                    render_samples.setdefault(page, []).append(time.perf_counter() - frame_started)
                 except StopIteration:
+                    attached.detach()
+                    attached = None
                     del pending[page]
                     print(
                         f"ELEMENT_PLAYBACK_PAGE_DONE|{slide.SlideIndex}|{int((time.monotonic()-started)*1000)}",
@@ -501,18 +949,27 @@ def run(manifest):
                     if pending and str(active.View.Slide.SlideID) == page:
                         later = sorted(pending, key=lambda p: slides[p].SlideIndex)
                         next_page = next(
-                            (
-                                p
-                                for p in later
-                                if slides[p].SlideIndex > slide.SlideIndex
-                            ),
+                            (p for p in later if slides[p].SlideIndex > slide.SlideIndex),
                             later[0],
                         )
                         active.View.GotoSlide(slides[next_page].SlideIndex)
                         slide = slides[next_page]
-                        last_view_check = time.monotonic()
-                time.sleep(FRAME_DELAY)
+                        page = next_page
+                        last_view_check = 0.0
+                remaining = FRAME_DELAY - (time.perf_counter() - frame_started)
+                if remaining > 0:
+                    time.sleep(remaining)
             # All helpers are already hidden. One cleanup after every page has finished.
+            for page, samples in render_samples.items():
+                ordered = sorted(samples)
+                metrics[page].update(
+                    rendered_frames=len(samples),
+                    active_render_seconds=round(sum(samples), 3),
+                    median_frame_ms=round(ordered[len(ordered) // 2] * 1000, 2),
+                    p95_frame_ms=round(
+                        ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))] * 1000, 2
+                    ),
+                )
             for page_helpers in helpers.values():
                 for helper in page_helpers:
                     helper.Delete()
@@ -532,8 +989,11 @@ def run(manifest):
                         raise RuntimeError("A preview element remains hidden")
             print("ELEMENT_PLAYBACK_SWARM_METRICS|" + json.dumps(metrics), flush=True)
             print("ELEMENT_PLAYBACK_WORKER_FINISHED", flush=True)
+            completed = True
         finally:
-            # Failed previews stay recoverable; never leave simulated cursors in saved output.
+            if bridge:
+                bridge.shutdown()
+            # Failed previews stay recoverable. Remove all temporary editor objects.
             if deck is not None:
                 for page_helpers in helpers.values():
                     for helper in page_helpers:
@@ -541,19 +1001,20 @@ def run(manifest):
                             helper.Delete()
                         except Exception:
                             pass
-                try:
-                    for slide in deck.Slides:
-                        ids = state["targets"].get(str(slide.SlideID), [])
-                        for shape in slide.Shapes:
-                            if shape.Id in ids:
-                                shape.Visible = -1
-                    deck.Save()
-                except Exception:
-                    pass
+                if not completed:
+                    try:
+                        for slide in deck.Slides:
+                            ids = state["targets"].get(str(slide.SlideID), [])
+                            for shape in slide.Shapes:
+                                if shape.Id in ids:
+                                    shape.Visible = -1
+                        deck.Save()
+                    except Exception:
+                        pass
+            for presenter in presenters:
+                presenter.close()
     return 0
 
 
 if __name__ == "__main__":
-    import sys
-
     raise SystemExit(run(sys.argv[1]))

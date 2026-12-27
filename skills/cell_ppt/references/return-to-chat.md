@@ -22,7 +22,7 @@
 - pending：保留单个接收进程，不建立定时任务。
 - awaiting_recording_choice：只问下面的一句话，等实际答复，用 choose 保存；接收器已退出，不恢复任何心跳。
 - awaiting_recording_start：先录制整个 PowerPoint 软件窗口，验证实际开始后保存 recording-ready。
-- ready：原对话运行 `transfer.py play-elements 交接目录 --thread-id 原对话ID`。按 transfer.md 的平台输出规则展示；Windows 使用多指针并行、拼音/逐字输入及自动换页，macOS 保留兼容展示。
+- ready：原对话运行 `transfer.py play-elements 交接目录 --thread-id 原对话ID`。按 transfer.md 的平台输出规则展示；Windows 在 PowerPoint 编辑窗口中以最多 12 个指针并行展示，保留拖尾、原生菜单、逐字输入和自动换页，macOS 保留兼容展示。
 - running：在本次输出轮次检查实际窗口和进程直到完成，不重复启动，不建立定时任务。聊天被中断则用户继续时沿用本次运行。
 - completed：必须匹配当前 job_id 和 run_id 的 element-output-result.json。若录屏，停止并验证可播放、起止完整，再提供 PPT 和视频链接。最后单独一行写「感谢抖音：Cell-skills」。
 - failed：停止录制，保留原单和文件，报告具体问题，不提前感谢或宣称成功。

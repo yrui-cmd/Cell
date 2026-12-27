@@ -28,10 +28,17 @@ class SwarmTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             swarm.com_retry(lambda: (_ for _ in ()).throw(ValueError('invalid')))
 
-    def test_ten_workers_and_no_deletion_during_page_animation(self):
+    def test_twelve_ordered_workers_and_no_per_glyph_deletion(self):
         import inspect
-        self.assertEqual(swarm.GRAPHIC_WORKERS + swarm.TEXT_WORKERS, 10)
-        self.assertEqual(len(swarm.COLORS), 10)
+        self.assertEqual(swarm.WORKER_COUNT, 12)
+        self.assertEqual(len(set(swarm.COLORS)), 12)
+        for count in (0, 1, 5, 12, 23, 72, 230):
+            sequence = list(range(count))
+            parts = swarm.split_path_sequence(sequence)
+            self.assertEqual(len(parts), 12)
+            self.assertEqual(sum(parts, []), sequence)
+            self.assertEqual(sum(bool(chunk) for chunk in parts), min(12, count))
+            self.assertLessEqual(len(swarm.leaders(parts, set(sequence))), 3)
         page = inspect.getsource(swarm.page_stream)
         self.assertNotIn('.Delete(', page)
         self.assertNotIn('.ZOrder(', page)
